@@ -74,16 +74,10 @@ public final class AgentEngine: ChangeEngine {
             if saidOp.insert("\(pid) \(kind)").inserted {
                 log("op result \(pid) \(wid) \(kind)")
             }
-            switch status {
-            case .applied:
-                // The change line, in the shipped engine's shape: said when the agent reports
-                // the window changed, once per (pid, wid).
-                if saidOp.insert("a \(pid) \(wid)").inserted { log("applying \(pid) \(wid)") }
-            case .unsupported, .tableFull, .noOriginal, .restored:
-                break   // a final answer: asking again asks for the same thing
-            case .deferred, .notFound, .superseded, .isKey, .notKey, .none:
-                again.append(wid)
-            }
+            // The change line, in the shipped engine's shape: said when the agent reports the window
+            // changed, once per (pid, wid).
+            if status == .applied, saidOp.insert("a \(pid) \(wid)").inserted { log("applying \(pid) \(wid)") }
+            if Self.applyHandsBack(status, stage: holder.client.lastOpStage) { again.append(wid) }
         }
         // The deferral line, in the shape ScanLoop's per-batch dedup knows: the agent answered
         // `deferred` (busy target, wake timer drains) or nothing at all (the transport is not
@@ -136,9 +130,8 @@ public final class AgentEngine: ChangeEngine {
             let status = asking(pid, holder.client) { holder.client.keyRead(wid: wid) }
             let kind = status.map { String(describing: $0) } ?? "nil(\(holder.client.lastOpStage ?? "?"))"
             Diagnostics.debug("op key \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
-            // No answer usually means a 5 s wait (a failed HELLO or send returns nil at once): an
-            // agent that missed one will miss the rest, and the scan loop is serial — stop here
-            // rather than hold every other app for 5 s per window.
+            // No answer: the first unanswered read waited (up to 5 s) and the client now holds this app's
+            // requests (`Silence`), so the rest would answer nil at once — stop here.
             guard status != nil else { break }
             if let state = Self.keyState(status) { states[wid] = state }
         }
@@ -150,6 +143,18 @@ public final class AgentEngine: ChangeEngine {
         case .isKey: return true
         case .notKey: return false
         default: return nil
+        }
+    }
+
+    /// Whether an apply's answer hands the window back to the scan loop (asked again later). A final
+    /// answer does not; neither does an apply the app received and left unanswered (`no-ack`): it may
+    /// yet run it — a silent app keeps its agent at Quit — so the window stays ours and Quit and Off
+    /// queue its restore behind it.
+    static func applyHandsBack(_ status: BlobClient.Status?, stage: String?) -> Bool {
+        switch status {
+        case .applied, .unsupported, .tableFull, .noOriginal, .restored: return false
+        case .none: return stage != "no-ack"
+        case .deferred, .notFound, .superseded, .isKey, .notKey: return true
         }
     }
 
@@ -265,8 +270,8 @@ public final class AgentEngine: ChangeEngine {
             // An install that timed out is ENQUEUED on the target's backlogged main queue and runs
             // when it drains. Keep this client (its pages persist) and poll `ready` each scan — never
             // recreate it (that would strand the enqueued entry and stack a second one). ensureAgent
-            // here only reads the flag; it does not re-install. On give-up it floors the next fresh
-            // attempt. (A busy app that parks also drains, so the poll usually adopts within seconds.)
+            // here only reads the flag or retries the adoption (never waiting on a silent app); it does not
+            // re-install. On give-up it floors the next fresh attempt. (A busy app that parks also drains, so the poll usually adopts within seconds.)
             if !reused && holder.client.isPendingInstall {
                 lock.unlock()
                 let began = Self.now()

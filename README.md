@@ -139,7 +139,7 @@ that app's own main thread — through a small agent it installs there once.
   never damaged, only left as it is until the app is quiet. Once the agent is installed, changes are
   just messages and do not wait on the app being idle.
 - **Quit / off.** Turning NoBorder off, quitting, or the app being terminated puts every window it
-  changed back and removes the agents it installed.
+  changed back and removes the agents it installed. An app that is not answering (hung) gets its restores queued instead and keeps its agent, which runs them when the app recovers; a later NoBorder reuses that agent (sandboxed apps excepted).
 - **Signing:** the app is signed with `com.apple.security.cs.debugger`, which is what lets it use
   `task_for_pid`. That, plus SIP being off, is the whole privilege it needs.
 
@@ -154,6 +154,7 @@ that app's own main thread — through a small agent it installs there once.
 - Quitting, turning NoBorder off, and the app being terminated all put the changed windows back and
   remove the agents. A `kill -9` of NoBorder leaves them changed, and a later NoBorder does not know
   about them: reopen those windows once.
+- A hung app costs NoBorder one wait (up to 5 s). After that NoBorder sends it nothing that waits until it answers again, and checks back after 10 s, doubling to 5 min.
 - Only AppKit windows change, including Chromium and Electron apps. Others keep their border.
 - Hot, always-busy apps may keep deferring the agent install; the window is deferred, never damaged.
 - Uses private AppKit APIs. If a macOS update removes one, that step is skipped and the app is not

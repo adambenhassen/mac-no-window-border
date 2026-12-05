@@ -66,8 +66,9 @@ d=$(depth_of baseline)
 [[ $(answer_of baseline) == answered ]] && num $d && (( d == 0 )) && says "engine: applying $HP $WID\$" 1 \
   && echo "PASS baseline: the agent applied the window, its port empty" \
   || { echo "FAIL baseline: $(line_of baseline)"; fail=1; }
+# An apply the stopped host received and left unanswered stays ours (Quit restores it): `answered`.
 m=$(ms_of first) a=$(depth_of first)
-[[ $(answer_of first) == again ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
+[[ $(answer_of first) == answered ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
   && echo "PASS phase A: the first apply to the stopped host waits once: ${m} ms" \
   || { echo "FAIL first: $(line_of first)"; fail=1; }
 m=$(ms_of held) d=$(depth_of held)
@@ -82,7 +83,7 @@ d=$(depth_of late)
 says "engine: agent $HP unanswered: holding requests (no-ack)" 2 && says "engine: agent $HP answers again after" 1 \
   && echo "PASS engine says unanswered (A and B) and answers again (A)" || { echo "FAIL phase A/B silence lines"; fail=1; }
 m=$(ms_of first2) a=$(depth_of first2)
-[[ $(answer_of first2) == again ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
+[[ $(answer_of first2) == answered ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
   && echo "PASS phase B: the stopped host is waited on once: ${m} ms" || { echo "FAIL first2: $(line_of first2)"; fail=1; }
 m=$(ms_of restore) d=$(depth_of restore)
 [[ $(answer_of restore) == again ]] && num $m && num $d && num $a && (( m < 50 && d == a + 1 )) \

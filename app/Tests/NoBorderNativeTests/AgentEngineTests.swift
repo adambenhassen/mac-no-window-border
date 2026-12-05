@@ -53,4 +53,18 @@ final class AgentEngineTests: XCTestCase {
         XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: nil, now: nil, stage: nil, at: 5 * s), [])
         XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: 5 * s, now: 5 * s, stage: "silent", at: 9 * s), [])
     }
+
+    /// An apply the app received and left unanswered (`no-ack`) may yet run — the agent stays at
+    /// Quit — so the window stays ours and Quit queues its restore behind it. One never sent (held
+    /// while silent, not delivered, no agent) or the agent's own "ask again" goes back to the scan.
+    func testAnUnansweredApplyStaysOursSoQuitRestoresIt() {
+        XCTAssertFalse(AgentEngine.applyHandsBack(nil, stage: "no-ack"), "received, unanswered: it may yet run")
+        XCTAssertTrue(AgentEngine.applyHandsBack(nil, stage: "silent"), "held: never sent")
+        XCTAssertTrue(AgentEngine.applyHandsBack(nil, stage: "op-send=268435460"), "not delivered")
+        XCTAssertTrue(AgentEngine.applyHandsBack(nil, stage: "no-install"))
+        XCTAssertTrue(AgentEngine.applyHandsBack(.deferred, stage: nil))
+        XCTAssertTrue(AgentEngine.applyHandsBack(.notFound, stage: nil))
+        XCTAssertFalse(AgentEngine.applyHandsBack(.applied, stage: nil))
+        XCTAssertFalse(AgentEngine.applyHandsBack(.unsupported, stage: nil), "a final answer")
+    }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import NoBorderNative
 
@@ -85,5 +86,20 @@ final class SilenceTests: XCTestCase {
         XCTAssertTrue(Silence.means(MACH_RCV_TIMED_OUT), "no handshake in time")
         XCTAssertFalse(Silence.means(MACH_SEND_INVALID_DEST), "the app or its agent is gone")
         XCTAssertFalse(Silence.means(KERN_SUCCESS))
+    }
+
+    /// Adoption gives a recorded agent up — dropping its record and installing another — only on
+    /// proof it is gone: its name unregistered in both namespaces, or its port dead. Anything else
+    /// is busy: retried, never reinstalled over.
+    func testOnlyProofRetiresARecordedAgent() {
+        XCTAssertTrue(BlobClient.provesGone(stage: "rz-not-found"))
+        XCTAssertTrue(BlobClient.provesGone(stage: "hello-send=\(MACH_SEND_INVALID_DEST)"))
+        XCTAssertFalse(BlobClient.provesGone(stage: "hello-send=\(MACH_SEND_TIMED_OUT)"), "a full queue")
+        XCTAssertFalse(BlobClient.provesGone(stage: "hello-send=268435457"), "another send error")
+        XCTAssertFalse(BlobClient.provesGone(stage: "handshake-rcv=268451843"))
+        XCTAssertFalse(BlobClient.provesGone(stage: "handshake-bad id=3010 token=0x1"))
+        XCTAssertFalse(BlobClient.provesGone(stage: "register-kr=1101"))
+        XCTAssertFalse(BlobClient.provesGone(stage: "rz-lookup-kr=1102/268435459"), "one namespace unsure")
+        XCTAssertFalse(BlobClient.provesGone(stage: "own-bootstrap"))
     }
 }

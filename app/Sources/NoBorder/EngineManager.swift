@@ -64,7 +64,7 @@ final class EngineManager: ObservableObject {
     /// and the recovery path for windows an older, injecting build left changed (verdict 4,
     /// 2026-10-20: the line must arrive even when no window qualifies, and must name the way back).
     static let modeLine = "resident agent: changes are messages, no per-change thread entry; "
-        + "quit removes the agents; an older build's leftovers: noborder-probe restore"
+        + "quit removes the agents (a hung app's stays, its restores queued); an older build's leftovers: noborder-probe restore"
 
     init() {
         enabled = UserDefaults.standard.object(forKey: "enabled") as? Bool ?? true

@@ -34,6 +34,12 @@ public final class BlobClient: @unchecked Sendable {
         helloDone && agentToken == ours
     }
 
+    /// Whether an adopt attempt's failure stage proves the recorded agent gone: its name unregistered
+    /// in both namespaces, or its port dead. Anything else is no evidence — the attempt is busy.
+    static func provesGone(stage: String) -> Bool {
+        stage == "rz-not-found" || stage == "hello-send=\(MACH_SEND_INVALID_DEST)"
+    }
+
     /// The token of the session the agent last registered: read through the task port, no stop.
     private var agentToken: UInt64? {
         agentBase.flatMap { task.readWord(at: $0 &+ UInt64(AgentBlob.pageSize + AgentBlob.tokenSlot)) }
@@ -165,13 +171,14 @@ public final class BlobClient: @unchecked Sendable {
         // stays valid for the look-up and the registration below.
         defer { mach_port_deallocate(mach_task_self_, bs) }
         var ns = bs
-        if Self.lookUp(bs, serviceName, &rz) != 0 {
+        let ownKr = Self.lookUp(bs, serviceName, &rz)
+        if ownKr != 0 {
             ns = targetBs
             let kr = targetBs == 0 ? -1 : Self.lookUp(targetBs, serviceName, &rz)
             guard kr == 0 else {
-                // BOOTSTRAP_UNKNOWN_SERVICE (1102, measured 2026-12-05): the name is not registered —
-                // the agent is gone. Any other failure says nothing about the agent.
-                lastOpStage = kr == 1102 ? "rz-not-found" : "rz-lookup-kr=\(kr)"
+                // BOOTSTRAP_UNKNOWN_SERVICE (1102, measured 2026-12-05) in both namespaces: the name is
+                // not registered — the agent is gone. Any other failure says nothing about the agent.
+                lastOpStage = ownKr == 1102 && kr == 1102 ? "rz-not-found" : "rz-lookup-kr=\(ownKr)/\(kr)"
                 return false
             }
         }
@@ -325,9 +332,11 @@ public final class BlobClient: @unchecked Sendable {
     /// caller must retry, never reinstall. While the app is silent (`Silence`) a retry never waits.
     private func attemptAdopt() -> AdoptResult {
         guard let rec = AgentRegistry.record(for: pid) else { lastAdoptReason = "no-record"; return .absent }
-        let live = Self.procStart(pid)
+        // An unreadable start is no evidence the process changed (AgentEngine.holderFor reads it the
+        // same way): busy. Only a different start proves the pid reused.
+        guard let live = Self.procStart(pid) else { lastAdoptReason = "busy:start-unreadable"; return .busy }
         guard rec.start == live else {
-            lastAdoptReason = "start-mismatch rec=\(rec.start) live=\(live.map(String.init) ?? "nil")"
+            lastAdoptReason = "start-mismatch rec=\(rec.start) live=\(live)"
             AgentRegistry.remove(pid: pid); return .absent
         }
         rzService = rec.service
@@ -343,8 +352,8 @@ public final class BlobClient: @unchecked Sendable {
                 if silence.step(lateAnswer: false, isRestore: false, wid: 0, now: now) == .probe {
                     silence.probed(at: now)
                     let connected = connectAgent()
-                    let gone = connected ? sendHello(timeout: 0) == MACH_SEND_INVALID_DEST
-                                         : lastOpStage == "rz-not-found"
+                    let gone = connected ? Self.provesGone(stage: "hello-send=\(sendHello(timeout: 0))")
+                                         : Self.provesGone(stage: lastOpStage ?? "")
                     if gone {
                         // The name no longer resolves or its port is dead: the silent agent is gone,
                         // and its silence with it. Absent: the caller installs fresh.
@@ -363,15 +372,9 @@ public final class BlobClient: @unchecked Sendable {
         if hello() { adopted = true; lastInstallFailure = nil; lastAdoptReason = "adopted"; return .adopted(rec.base) }
         let stage = lastOpStage ?? ""
         forgetAgent()
-        // A completed SEND with no good handshake, a SEND that timed out on a full queue, our own
-        // reply service failing to register, or a look-up that failed for a reason other than an
-        // unregistered name means alive-but-busy (none is evidence the agent is gone); an unregistered
-        // name ("rz-not-found") or another send failure ("hello-send=…") means the registration or port
-        // is gone.
-        if stage.hasPrefix("handshake-") || stage == "hello-send=\(MACH_SEND_TIMED_OUT)"
-            || stage.hasPrefix("register-kr=") || stage.hasPrefix("rz-lookup-kr=") {
-            lastAdoptReason = "busy:\(stage)"; return .busy
-        }
+        // Gone only on proof (`provesGone`); anything else — no handshake, a full queue, a local
+        // registration or look-up error — is alive-but-busy: retried, never reinstalled over.
+        guard Self.provesGone(stage: stage) else { lastAdoptReason = "busy:\(stage)"; return .busy }
         lastAdoptReason = "absent:\(stage)"
         AgentRegistry.remove(pid: pid)
         return .absent
@@ -557,8 +560,12 @@ public final class BlobClient: @unchecked Sendable {
         }
         // The COMPLEX handshake (the tool's `ToolHandshake` verbatim): header(24), port
         // descriptor at 24–39 (count, name, pads, disposition, type), token at 40.
-        let id = buf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: Int32.self) }
-        let token = buf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
+        let (id, token) = buf.withUnsafeMutableBytes { b -> (Int32, UInt64) in
+            let fields = (b.loadUnaligned(fromByteOffset: 20, as: Int32.self),
+                          b.loadUnaligned(fromByteOffset: 40, as: UInt64.self))
+            mach_msg_destroy(b.bindMemory(to: mach_msg_header_t.self).baseAddress!)   // its send right
+            return fields
+        }
         guard id == 2003 && token == helloToken else {
             lastOpStage = "handshake-bad id=\(id) token=0x" + String(token, radix: 16)
             Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
@@ -659,7 +666,18 @@ public final class BlobClient: @unchecked Sendable {
         // stage). The session persists in the agent (tokenSlot, toolPortSlot): say HELLO only when
         // it is not ours — its HELLO runs bootstrap_look_up on the app's main thread.
         if !planted {
-            guard sessionLive || hello() else { return nil }
+            guard sessionLive || hello() else {
+                // A restore whose HELLO just went unanswered is queued like any restore to a silent
+                // app (the HELLO is ahead of it in the queue): Quit and Off must not leave it changed.
+                if id == 3002, silence.since != nil, !silence.queuedRestores.contains(wid) {
+                    pointAtAgent()
+                    if sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 0).kr == KERN_SUCCESS {
+                        silence.queued(wid)
+                    }
+                    lastOpStage = "silent"
+                }
+                return nil
+            }
         }
         pointAtAgent()
         let (gen, kr) = sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 2000)
@@ -677,11 +695,15 @@ public final class BlobClient: @unchecked Sendable {
                          MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, 500, 0)
             }
             guard rkr == KERN_SUCCESS else { continue }
-            let id = ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: Int32.self) }
-            guard id == 3010 else { continue }
-            let ackGen = ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 24, as: UInt64.self) }
-            guard ackGen == gen else { continue }
-            let status = ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
+            // Read, then destroy: a stray late handshake carries a send right.
+            let (id, ackGen, status) = ack.withUnsafeMutableBytes { b -> (Int32, UInt64, UInt64) in
+                let fields = (b.loadUnaligned(fromByteOffset: 20, as: Int32.self),
+                              b.loadUnaligned(fromByteOffset: 24, as: UInt64.self),
+                              b.loadUnaligned(fromByteOffset: 40, as: UInt64.self))
+                mach_msg_destroy(b.bindMemory(to: mach_msg_header_t.self).baseAddress!)
+                return fields
+            }
+            guard id == 3010, ackGen == gen else { continue }
             lastOpStage = nil
             silence.answered()
             guard let answer = Status(rawValue: status) else { helloDone = false; return nil }

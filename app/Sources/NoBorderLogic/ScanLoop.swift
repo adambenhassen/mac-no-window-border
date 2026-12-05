@@ -122,6 +122,7 @@ public final class ScanLoop {
     }
 
     /// Put every window we changed back, then release what the engine holds on the user's processes.
+    /// A hung app's restores are queued, not waited on (the engine keeps its agent so they run).
     ///
     /// Called from the main thread (the menu's Off and Quit, and the app's termination): it waits for
     /// a cycle in flight, because that cycle is in the same apps we are about to restore. Nothing
