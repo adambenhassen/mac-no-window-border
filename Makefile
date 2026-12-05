@@ -46,6 +46,7 @@ test:
 	tests/engine.sh
 	tests/agent.sh
 	tests/blobagent.sh
+	tests/silence.sh
 	tests/focus.sh
 
 testtools: tests/hostapp tests/winpixels tests/pxband tests/wbounds tests/plainrunloop

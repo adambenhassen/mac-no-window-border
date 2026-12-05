@@ -1,7 +1,7 @@
 import Foundation
 import NoBorderNative
 
-let usage = "usage: noborder-probe taskport|mainthread|park|threadinfo|runstate <pid> | run <pid> <wid> applied|restored|buttons-hidden|key|noop [fault] | run-repeat <pid> <wid> <mode> <count> | apply|restore <pid> <wid>… | agent-ping <pid> <port-name> | agent-install <pid> | agent-install-fault <pid> | agent-dump <pid> <hex-base> | agent-portinfo <pid> <hex-name> | agent-code <pid> <hex-base> <words> | agent-barrier <pid> <wid> (rendezvous: noborder-tool <pid> [count])"
+let usage = "usage: noborder-probe taskport|mainthread|park|threadinfo|runstate <pid> | run <pid> <wid> applied|restored|buttons-hidden|key|noop [fault] | run-repeat <pid> <wid> <mode> <count> | apply|restore <pid> <wid>… | agent-ping <pid> <port-name> | agent-install <pid> | agent-silence <pid> <wid> | agent-install-fault <pid> | agent-dump <pid> <hex-base> | agent-portinfo <pid> <hex-name> | agent-code <pid> <hex-base> <words> | agent-barrier <pid> <wid> (rendezvous: noborder-tool <pid> [count])"
 let args = CommandLine.arguments
 guard args.count >= 3, let pid = Int32(args[2]) else {
     print(usage)
@@ -54,6 +54,21 @@ do {
     fail("\(args[1]) \(p) not-found")
 } catch {
     fail("\(args[1]) \(pid) error: \(error)")
+}
+
+/// The kernel's MACH_PORT_RECEIVE_STATUS for a receive right in the target's space (a target-space
+/// name): [1] seqno, [2] mscount, [3] qlimit, [4] msgcount (queue depth), [5] sorights, [6] srights,
+/// [7] pdrequest, [8] nsrequest, [9] flags. No stop: the kernel answers, the target's threads do not.
+func receiveStatus(_ name: mach_port_name_t) -> (kr: Int32, status: [UInt32]) {
+    typealias GAFn = @convention(c) (mach_port_name_t, mach_port_name_t, mach_port_flavor_t, UnsafeMutableRawPointer, UnsafeMutablePointer<mach_msg_type_number_t>) -> Int32
+    guard let gaSym = dlsym(dlopen(nil, RTLD_LAZY), "mach_port_get_attributes") else { return (-1, []) }
+    let ga = unsafeBitCast(gaSym, to: GAFn.self)
+    var status = [UInt32](repeating: 0, count: 10)
+    var count = mach_msg_type_number_t(10)
+    let kr = status.withUnsafeMutableBytes { b in
+        ga(task.port, name, mach_port_flavor_t(MACH_PORT_RECEIVE_STATUS), b.baseAddress!, &count)
+    }
+    return (kr, status)
 }
 
 // The rendezvous client is noborder-tool, not this binary. Byte-identical 0x13 sends
@@ -163,6 +178,96 @@ case "agent-engine":
         }
     }
     engine.shutdown()
+case "agent-silence":
+    // Hung-app backoff (2026-12-05), live: the app's engine (AgentEngine) against a host this verb
+    // stops and continues itself (SIGSTOP/SIGCONT). Only this checkout's tests/hostapp: its resolved
+    // path and its start time are checked before every signal. Run it from tests/silence.sh, whose
+    // exit trap continues the host if this process dies while the host is stopped.
+    // Phase A: a hung app is waited on once, then held; the recheck probe goes out without waiting;
+    // the late answer resumes it. Phase B: Quit while hung queues the restore and keeps the agent;
+    // the app runs the restore when it continues. Phase C: NoBorder starts again while the app is
+    // hung: adopting the kept agent waits once, then never, and adopts it — no second install — once
+    // the app continues (the reply service registers once per namespace: a second bootstrap_register
+    // answers 1101). Each step prints its answer, its time, and the
+    // agent port's queue depth (the kernel's count: what was really sent).
+    guard args.count == 4, let wid = UInt32(args[3]) else { fail("agent-silence <pid> <wid>") }
+    let hostPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("tests/hostapp").resolvingSymlinksInPath().path
+    func pathOf(_ p: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(p, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return URL(fileURLWithPath: String(cString: buf)).resolvingSymlinksInPath().path
+    }
+    func startOf(_ p: pid_t) -> UInt64? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return UInt64(info.pbi_start_tvsec) &* 1_000_000 &+ UInt64(info.pbi_start_tvusec)
+    }
+    guard pathOf(pid) == hostPath, let hostStart = startOf(pid) else {
+        fail("agent-silence \(pid): not \(hostPath) (this verb stops its target)")
+    }
+    func signalHost(_ sig: Int32) {
+        guard pathOf(pid) == hostPath, startOf(pid) == hostStart else { fail("agent-silence \(pid): the host changed") }
+        guard kill(pid, sig) == 0 else { fail("agent-silence \(pid): kill(\(sig)) failed errno=\(errno)") }
+    }
+    let engine = AgentEngine(log: { print("engine: \($0)") })
+    func depth(_ base: UInt64) -> Int {
+        guard let name = AgentInstaller(task: task).readSlot(base: base, AgentBlob.agentPortSlot) else { return -1 }
+        let (kr, status) = receiveStatus(mach_port_name_t(truncatingIfNeeded: name))
+        return kr == KERN_SUCCESS && status.count == 10 ? Int(status[4]) : -1
+    }
+    func step(_ label: String, _ base: UInt64, _ answered: () -> Bool) {
+        let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let ok = answered()
+        let ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1_000_000
+        print("agent-silence \(pid) \(label) \(ok ? "answered" : "again") ms=\(ms) depth=\(depth(base))")
+    }
+    // The install needs the host parked: a busy host refuses (entry-not-parked, retried after a 2 s
+    // floor) and the window comes back; ask again until the agent applies it.
+    var applied = false
+    for _ in 1...8 {
+        applied = engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty
+        if applied { break }
+        usleep(1_000_000)
+    }
+    guard applied, let base = engine.agentBase(pid: pid) else {
+        print("agent-silence \(pid) baseline again")
+        engine.shutdown()
+        exit(1)
+    }
+    print("agent-silence \(pid) baseline answered depth=\(depth(base))")
+    // Phase A.
+    signalHost(SIGSTOP)
+    usleep(100_000)
+    step("first", base) { engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    step("held", base) { engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    usleep(10_500_000)   // past the first recheck (10 s after the unanswered wait), still stopped
+    step("probe", base) { engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    signalHost(SIGCONT)
+    usleep(1_000_000)
+    step("late", base) { !engine.keyWindows(pid: pid, windows: [wid]).isEmpty }
+    // Phase B.
+    signalHost(SIGSTOP)
+    usleep(100_000)
+    step("first2", base) { engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    step("restore", base) { engine.restore(pid: pid, windows: [wid]).isEmpty }
+    step("shutdown", base) { engine.shutdown(); return false }
+    signalHost(SIGCONT)
+    usleep(1_000_000)
+    for row in AgentInstaller(task: task).dumpRows(base: base) where row.contains(" wid=\(wid) ") {
+        print("agent-silence \(pid) row: \(row)")
+    }
+    // Phase C.
+    let relaunched = AgentEngine(log: { print("engine: \($0)") })
+    signalHost(SIGSTOP)
+    usleep(100_000)
+    step("adopt1", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    step("adopt2", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    signalHost(SIGCONT)
+    usleep(1_000_000)
+    step("adopted", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    relaunched.shutdown()
 case "agent-install":
     // P1a blob install: the installer writes the two pages (code RX, state RW) and runs the
     // entry as a dispatched block under the fault guard; the pages stay mapped, owned by no
@@ -214,12 +319,8 @@ case "agent-portinfo":
     // Debug: the kernel's view of an installed blob's CFMachPort name (a target-space name, from
     // agent-dump's agentPort): msgcount = queue depth, srights/sorights/mscount, pdrequest.
     guard args.count > 3, let name = UInt32(args[3], radix: 16) else { fail("agent-portinfo \(pid) wants a hex name") }
-    typealias GAFn = @convention(c) (mach_port_name_t, mach_port_name_t, mach_port_flavor_t, UnsafeMutableRawPointer, UnsafeMutablePointer<mach_msg_type_number_t>) -> Int32
-    guard let gaSym = dlsym(dlopen(nil, RTLD_LAZY), "mach_port_get_attributes") else { fail("agent-portinfo \(pid) no mach_port_get_attributes") }
-    let ga = unsafeBitCast(gaSym, to: GAFn.self)
-    var pbuf = [UInt32](repeating: 0, count: 10)
-    var pcnt = mach_msg_type_number_t(10)
-    let pkr = pbuf.withUnsafeMutableBytes { b in ga(task.port, name, mach_port_flavor_t(MACH_PORT_RECEIVE_STATUS), b.baseAddress!, &pcnt) }
+    let (pkr, pbuf) = receiveStatus(name)
+    guard pbuf.count == 10 else { fail("agent-portinfo \(pid) no mach_port_get_attributes") }
     print("agent-portinfo \(pid) name=0x" + String(name, radix: 16) + " kr=\(pkr) "
           + "seqno=\(pbuf[1]) mscount=\(pbuf[2]) qlimit=\(pbuf[3]) msgcount=\(pbuf[4]) "
           + "sorights=\(pbuf[5]) srights=\(pbuf[6]) pdrequest=\(pbuf[7]) nsrequest=\(pbuf[8]) "

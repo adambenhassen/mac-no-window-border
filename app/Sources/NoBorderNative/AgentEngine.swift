@@ -225,6 +225,14 @@ public final class AgentEngine: ChangeEngine {
         return "agents: \(installed) installed, \(pending) pending, \(refused) refused"
     }
 
+    /// The page base of the agent this engine drives in `pid`, nil when none is installed
+    /// (diagnostics: the probe reads the agent's port and rows with it).
+    public func agentBase(pid: pid_t) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return holders[pid]?.base
+    }
+
     private static func milliseconds(since began: TimeInterval) -> String {
         String(format: "%.1f", (now() - began) * 1000)
     }
