@@ -103,7 +103,7 @@ echo "$row2" | grep -q "flags=7" && echo "PASS flags exact after apply+capture: 
   || { echo "FAIL flags not exact: $row2"; fail=1; }
 echo "$row2" | grep -q "origShadow=1" && echo "PASS captured shadow is the REAL original (1)" \
   || { echo "FAIL shadow original not captured: $row2"; fail=1; }
-# the pending marker exactly once (flags 9, never 17): two ops landing in the tracking pump
+# the pending marker exactly once (flags 15, never 23): two ops landing in the tracking pump
 kill -USR1 $HP; sleep 0.3
 s1=$(op $HP apply $WID2 7 1 | status_of); s2=$(op $HP apply $WID2 0 1 | status_of)
 row2=$($probe agent-rows $HP $BASE | grep "wid=$WID2 ")
@@ -143,7 +143,14 @@ op $HP restore $WID2 1 | grep -q "status=2 (restored)" || { echo "FAIL restore w
 op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && echo "PASS real window applies after the fill" \
   || { echo "FAIL real window apply after the fill: $(tail -1 $out/ops.log)"; fail=1; }
 op $HP restore $WID 1 > /dev/null
-$probe run $HP $WID restored | grep -q "result=ok" && echo "PASS host responsive after full table" || { echo "FAIL responsive after full table"; fail=1; }
+# The probe's entry needs the main thread idle within 0.25 s, and the ops above leave AppKit
+# re-compositing for a moment (measured 2026-12-05: not-parked once, 1 s after a restore), so
+# responsive means it parks within a few tries; a wedged host never does.
+for try in 1 2 3 4 5; do
+  $probe run $HP $WID restored > $out/resp.out 2>&1; grep -q "result=ok" $out/resp.out && break; sleep 0.5
+done
+grep -q "result=ok" $out/resp.out && echo "PASS host responsive after full table (try $try)" \
+  || { echo "FAIL responsive after full table: $(tail -1 $out/resp.out)"; fail=1; }
 
 echo "== (6) deferral by starvation: ops during the tracking pump =="
 kill -USR1 $HP; sleep 0.3   # one ~2 s NSMenuTrackingMode session (the tool's handshake+ACK ride out it)
