@@ -35,14 +35,22 @@ public final class AgentEngine: ChangeEngine {
     /// The floor on install retries against a target that refused (seconds).
     private static let installRetryFloor: TimeInterval = 2.0
 
-    /// Whether the blob's `err` from an entry that ran without publishing ready rules the process
-    /// out for its whole life. BOOTSTRAP_NOT_PRIVILEGED (1100): an App-Sandboxed process may not
-    /// `bootstrap_register` (measured 2026-10-21 on new Outlook). Every retry runs the entry again
-    /// and leaves its pages mapped (a run entry is not freed — publication is not transactional),
-    /// so retrying it every floor grew Outlook by ~110 MB in a day (measured 2026-10-22).
-    static func isPermanentRefusal(installErr: UInt64?) -> Bool {
-        installErr == 1100
+    /// Whether an install refusal rules the process out for its whole life. BOOTSTRAP_NOT_PRIVILEGED
+    /// (blob err 1100): an App-Sandboxed process may not `bootstrap_register` (measured 2026-10-21 on
+    /// new Outlook). Every retry runs the entry again and leaves its pages mapped (a run entry is not
+    /// freed — publication is not transactional), so retrying it every floor grew Outlook by ~110 MB
+    /// in a day (measured 2026-10-22). `executableRefusals`: the installer's answers from the target's
+    /// executable — its path or its architecture — which hold for as long as the process runs.
+    static func isPermanentRefusal(failure: String?, installErr: UInt64?) -> Bool {
+        installErr == 1100 || failure.map(executableRefusals.contains) == true
     }
+
+    /// The installer's refusals read from the target's executable before it touches the target
+    /// (`AgentInstaller.install`): Apple's platform locations, arm64e, and non-arm64 binaries.
+    /// 13,962 platform refusals were retried every floor for their processes' lives (logs, 2026-12-05).
+    private static let executableRefusals: Set<String> = [
+        "platform-target-refused", "arm64e-target-refused", "not-arm64",
+    ]
 
     private let lock = NSLock()
     private var holders: [pid_t: Holder] = [:]
@@ -321,10 +329,11 @@ public final class AgentEngine: ChangeEngine {
         } else if holder.base == nil {
             installAttempts[pid] = attempt + 1
             holder.failedInstallAt = Self.now()
-            holder.permanentlyRefused = Self.isPermanentRefusal(installErr: client.lastInstallErr)
+            holder.permanentlyRefused = Self.isPermanentRefusal(failure: client.lastInstallFailure,
+                                                                installErr: client.lastInstallErr)
             log("engine refused \(pid): agent install refused: \(client.lastInstallFailure ?? "no report")"
                 + (client.lastInstallErr.map { " err=\($0)" } ?? "")
-                + (holder.permanentlyRefused ? " (sandboxed: not retried)" : ""))
+                + (holder.permanentlyRefused ? " (not retried)" : ""))
         } else if let base = holder.base {
             installAttempts.removeValue(forKey: pid)
             sayLive(pid, client, base: base, took: Self.milliseconds(since: began))
