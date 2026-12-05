@@ -55,9 +55,10 @@ public final class BlobClient: @unchecked Sendable {
     /// Receive everything waiting on the reply port, without waiting. An ACK (3010) or a handshake
     /// (2003) means the app has run something sent before it went quiet. Every message is destroyed
     /// (a handshake carries a send right; `mach_msg_destroy` never touches the receive port).
+    /// At most 64 messages per pass.
     private func drainLateAnswers() -> Bool {
         var any = false
-        while true {
+        for _ in 0..<64 {
             var buf = [UInt8](repeating: 0, count: 128)
             let (kr, id) = buf.withUnsafeMutableBytes { b -> (Int32, Int32) in
                 let header = b.bindMemory(to: mach_msg_header_t.self).baseAddress!
@@ -70,13 +71,15 @@ public final class BlobClient: @unchecked Sendable {
             guard kr == KERN_SUCCESS else { return any }
             if id == 3010 || id == 2003 { any = true }
         }
+        return any
     }
 
-    /// A HELLO with no wait when the agent's session is another client's (bootstrap agents only):
-    /// the agent registers ours when it runs it, so ops queued behind it pass its session gate.
-    private func reclaimSessionWithoutWaiting() {
-        guard !planted, agentToken != helloToken, connectAgent() else { return }
-        _ = sendHello(timeout: 0)
+    /// A HELLO with no wait when the agent's session is another client's (bootstrap agents only): the
+    /// agent registers ours when it runs it, so ops queued behind it pass its session gate. False when
+    /// that HELLO was needed and could not be queued: an op sent now would be dropped at the gate.
+    private func reclaimSessionWithoutWaiting() -> Bool {
+        guard !planted, agentToken != helloToken else { return true }
+        return connectAgent() && sendHello(timeout: 0) == KERN_SUCCESS
     }
 
     // The shape-magic sender: one raw thread created before any target work, sending bytes we
@@ -146,6 +149,10 @@ public final class BlobClient: @unchecked Sendable {
     /// An agent installed by the tool/probe under the pid convention is not this client's
     /// agent; each install is addressed by the name its own installer generated.
     private var rzService: String?
+    /// Whether this client's reply service is registered. A name registers once — a second
+    /// bootstrap_register of it answers BOOTSTRAP_NAME_IN_USE (1101, measured 2026-12-05) — while an
+    /// adopt retry looks the agent up again.
+    private var toolRegistered = false
     private func connectAgent() -> Bool {
         if agentRemote != 0 { return true }
         guard let serviceName = rzService else { lastOpStage = "no-install"; return false }
@@ -161,8 +168,15 @@ public final class BlobClient: @unchecked Sendable {
                 lastOpStage = "rz-not-found"; return false
             }
         }
-        let regKr = toolService.withCString({ Self.register(ns, $0, toolRcv) })
-        guard regKr == 0 else { lastOpStage = "register-kr=\(regKr)"; return false }
+        if !toolRegistered {
+            let regKr = toolService.withCString({ Self.register(ns, $0, toolRcv) })
+            guard regKr == 0 else {
+                mach_port_deallocate(mach_task_self_, rz)
+                lastOpStage = "register-kr=\(regKr)"
+                return false
+            }
+            toolRegistered = true
+        }
         agentRemote = rz
         rzSend = rz
         sendRemote = rz
@@ -331,10 +345,12 @@ public final class BlobClient: @unchecked Sendable {
         if hello() { adopted = true; lastInstallFailure = nil; lastAdoptReason = "adopted"; return .adopted(rec.base) }
         let stage = lastOpStage ?? ""
         forgetAgent()
-        // A completed SEND with no good handshake, or a SEND that timed out on a full queue, means
-        // alive-but-busy; a connect or other send failure ("rz-not-found", "hello-send=…") means the
+        // A completed SEND with no good handshake, a SEND that timed out on a full queue, or our own
+        // reply service failing to register means alive-but-busy (a local failure is no evidence the
+        // agent is gone); a look-up or other send failure ("rz-not-found", "hello-send=…") means the
         // registration or port is gone.
-        if stage.hasPrefix("handshake-") || stage == "hello-send=\(MACH_SEND_TIMED_OUT)" {
+        if stage.hasPrefix("handshake-") || stage == "hello-send=\(MACH_SEND_TIMED_OUT)"
+            || stage.hasPrefix("register-kr=") {
             lastAdoptReason = "busy:\(stage)"; return .busy
         }
         lastAdoptReason = "absent:\(stage)"
@@ -401,7 +417,11 @@ public final class BlobClient: @unchecked Sendable {
                 adoptBusy = false; adoptPolls = 0
                 return base
             case .busy:
-                adoptBusy = true; adoptPolls += 1
+                // A silent app (it left a HELLO unanswered) costs nothing to keep asking — the attempt
+                // never waits — so it does not use up the polls: giving up would hand the app to a
+                // fresh client, whose first HELLO waits again.
+                adoptBusy = true
+                if silence.since == nil { adoptPolls += 1 }
                 if adoptPolls >= Self.maxPendingPolls { adoptBusy = false; lastInstallFailure = "adopt-giveup"; return nil }
                 lastInstallFailure = "adopt-pending"
                 return nil
@@ -495,11 +515,14 @@ public final class BlobClient: @unchecked Sendable {
         var buf = [UInt8](repeating: 0, count: 128)
         var kr: Int32 = MACH_RCV_TIMED_OUT
         let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        while clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 5_000_000_000 {
+        while true {
+            let elapsedMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1_000_000
+            guard elapsedMs < 5000 else { break }
+            let slice = mach_msg_timeout_t(min(500, 5000 - elapsedMs))
             buf = [UInt8](repeating: 0, count: 128)
             kr = buf.withUnsafeMutableBytes { b in
                 mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
-                         MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, 500, 0)
+                         MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, slice, 0)
             }
             let lateAck = kr == KERN_SUCCESS
                 && buf.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: 20, as: Int32.self) }) == 3010
@@ -588,10 +611,11 @@ public final class BlobClient: @unchecked Sendable {
             // Quit and Off restore every applied window: the app runs this one when it recovers. The
             // agent drops an op whose session is not its last HELLO's: when another client took the
             // session, a HELLO goes first, unanswered. Marked queued only once it is in the queue.
-            reclaimSessionWithoutWaiting()
-            pointAtAgent()
-            if sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 0).kr == KERN_SUCCESS {
-                silence.queued(wid)
+            if reclaimSessionWithoutWaiting() {
+                pointAtAgent()
+                if sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 0).kr == KERN_SUCCESS {
+                    silence.queued(wid)
+                }
             }
             lastOpStage = "silent"
             return nil
