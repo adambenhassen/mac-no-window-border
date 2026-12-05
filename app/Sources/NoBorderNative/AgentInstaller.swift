@@ -38,6 +38,15 @@ public final class AgentInstaller {
 
     public init(task: TargetTask) { self.task = task }
 
+    /// Refusals read from the target's executable before the target is touched: they hold for the
+    /// process's life, so the engine never retries them (`AgentEngine.isPermanentRefusal`). Apple's
+    /// platform locations, arm64e, and non-arm64 binaries; 13,962 platform refusals were retried
+    /// every floor for their processes' lives (logs, 2026-12-05).
+    static let platformRefusal = "platform-target-refused"
+    static let arm64eRefusal = "arm64e-target-refused"
+    static let notArm64Refusal = "not-arm64"
+    static let executableRefusals: Set<String> = [platformRefusal, arm64eRefusal, notArm64Refusal]
+
     /// nil on success; the reason it refused — always before the target was touched, except the
     /// listed post-entry failures, which are the blob's own answers.
     /// `plantPort` opts into the bootstrap-free rendezvous: the controller plants a receive right in
@@ -53,12 +62,12 @@ public final class AgentInstaller {
         guard let execAddresses = AddressTable.current() else { return (nil, "no-exec-addresses") }
         guard let arch = Self.architecture(of: pid_t(truncatingIfNeeded: pid)) else { return (nil, "unreadable-executable") }
         guard arch == .arm64 else {
-            return (nil, arch == .arm64e ? "arm64e-target-refused" : "not-arm64")
+            return (nil, arch == .arm64e ? Self.arm64eRefusal : Self.notArm64Refusal)
         }
         guard let path = Self.executablePath(pid_t(truncatingIfNeeded: pid)) else {
             return (nil, "unreadable-executable-path")
         }
-        guard !Self.isPlatformPath(path) else { return (nil, "platform-target-refused") }
+        guard !Self.isPlatformPath(path) else { return (nil, Self.platformRefusal) }
         guard let main = task.mainThread() else { return (nil, "no-main-thread") }
 
         let namePrefix = Self.namePrefix()

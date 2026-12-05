@@ -39,18 +39,26 @@ public final class AgentEngine: ChangeEngine {
     /// (blob err 1100): an App-Sandboxed process may not `bootstrap_register` (measured 2026-10-21 on
     /// new Outlook). Every retry runs the entry again and leaves its pages mapped (a run entry is not
     /// freed — publication is not transactional), so retrying it every floor grew Outlook by ~110 MB
-    /// in a day (measured 2026-10-22). `executableRefusals`: the installer's answers from the target's
-    /// executable — its path or its architecture — which hold for as long as the process runs.
+    /// in a day (measured 2026-10-22). `AgentInstaller.executableRefusals`: the installer's answers from
+    /// the target's executable — its path or its architecture — which hold for as long as the process runs.
     static func isPermanentRefusal(failure: String?, installErr: UInt64?) -> Bool {
-        installErr == 1100 || failure.map(executableRefusals.contains) == true
+        installErr == 1100 || failure.map(AgentInstaller.executableRefusals.contains) == true
     }
 
-    /// The installer's refusals read from the target's executable before it touches the target
-    /// (`AgentInstaller.install`): Apple's platform locations, arm64e, and non-arm64 binaries.
-    /// 13,962 platform refusals were retried every floor for their processes' lives (logs, 2026-12-05).
-    private static let executableRefusals: Set<String> = [
-        "platform-target-refused", "arm64e-target-refused", "not-arm64",
-    ]
+    /// Whether to keep a refusal for the process's life: a permanent one, on a holder bound to a known
+    /// process start. Without a start, pid reuse goes unseen and the refusal would outlive its process,
+    /// so it is retried like a momentary one.
+    static func refusesForLife(failure: String?, installErr: UInt64?, start: UInt64?) -> Bool {
+        start != nil && isPermanentRefusal(failure: failure, installErr: installErr)
+    }
+
+    /// The refusal line: the installer's reason, the blob's err when there is one, and whether the
+    /// refusal is kept for the process's life.
+    private func sayRefused(_ pid: pid_t, _ client: BlobClient, forLife: Bool) {
+        log("engine refused \(pid): agent install refused: \(client.lastInstallFailure ?? "no report")"
+            + (client.lastInstallErr.map { " err=\($0)" } ?? "")
+            + (forLife ? " (not retried)" : ""))
+    }
 
     private let lock = NSLock()
     private var holders: [pid_t: Holder] = [:]
@@ -288,7 +296,10 @@ public final class AgentEngine: ChangeEngine {
                     sayLive(pid, holder.client, base: base, took: Self.milliseconds(since: began))
                 } else if !holder.client.isPendingInstall {
                     holder.failedInstallAt = Self.now()
-                    log("engine refused \(pid): agent install refused: \(holder.client.lastInstallFailure ?? "no report")")
+                    holder.permanentlyRefused = Self.refusesForLife(
+                        failure: holder.client.lastInstallFailure, installErr: holder.client.lastInstallErr,
+                        start: holder.start)
+                    sayRefused(pid, holder.client, forLife: holder.permanentlyRefused)
                 }
                 return holder
             }
@@ -329,11 +340,9 @@ public final class AgentEngine: ChangeEngine {
         } else if holder.base == nil {
             installAttempts[pid] = attempt + 1
             holder.failedInstallAt = Self.now()
-            holder.permanentlyRefused = Self.isPermanentRefusal(failure: client.lastInstallFailure,
-                                                                installErr: client.lastInstallErr)
-            log("engine refused \(pid): agent install refused: \(client.lastInstallFailure ?? "no report")"
-                + (client.lastInstallErr.map { " err=\($0)" } ?? "")
-                + (holder.permanentlyRefused ? " (not retried)" : ""))
+            holder.permanentlyRefused = Self.refusesForLife(
+                failure: client.lastInstallFailure, installErr: client.lastInstallErr, start: start)
+            sayRefused(pid, client, forLife: holder.permanentlyRefused)
         } else if let base = holder.base {
             installAttempts.removeValue(forKey: pid)
             sayLive(pid, client, base: base, took: Self.milliseconds(since: began))

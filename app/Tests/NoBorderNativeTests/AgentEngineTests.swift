@@ -31,6 +31,25 @@ final class AgentEngineTests: XCTestCase {
         }
     }
 
+    func testPermanentRefusalNeedsAKnownStart() {
+        XCTAssertTrue(AgentEngine.refusesForLife(failure: "platform-target-refused", installErr: nil, start: 1))
+        XCTAssertFalse(AgentEngine.refusesForLife(failure: "platform-target-refused", installErr: nil, start: nil),
+                       "no start: pid reuse goes unseen")
+        XCTAssertFalse(AgentEngine.refusesForLife(failure: nil, installErr: 1100, start: nil))
+    }
+
+    func testPendingGiveUpOfASandboxedInstallIsForLife() {
+        XCTAssertTrue(AgentEngine.refusesForLife(failure: "pending-giveup", installErr: 1100, start: 1))
+        XCTAssertFalse(AgentEngine.refusesForLife(failure: "pending-giveup", installErr: nil, start: 1),
+                       "a bootstrap pending give-up is retried")
+        XCTAssertFalse(AgentEngine.refusesForLife(failure: "adopt-giveup", installErr: nil, start: 1))
+    }
+
+    func testExecutableRefusalsAreTheInstallersStrings() {
+        XCTAssertEqual(AgentInstaller.executableRefusals,
+                       ["platform-target-refused", "arm64e-target-refused", "not-arm64"])
+    }
+
     /// The start time binds a holder to its process (pid reuse). The engine's own sysctl copy
     /// answered ENOMEM for every pid (measured 2026-12-05), so reuse was never detected.
     func testProcStartNamesALiveProcessStablyAndAnExitedOneNot() throws {
