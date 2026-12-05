@@ -185,7 +185,8 @@ public final class AgentEngine: ChangeEngine {
     }
 
     /// Release everything: remove every installed agent (P1d removal: the run loop loses
-    /// the source, the pages go). Windows the tracker said were applied should be restored
+    /// the source, the pages go) — except a silent app's, which is kept so the restores queued in
+    /// its port run when it recovers. Windows the tracker said were applied should be restored
     /// by the caller (the quit path restores) before this runs.
     public func shutdown() {
         lock.lock()
@@ -193,15 +194,15 @@ public final class AgentEngine: ChangeEngine {
         holders.removeAll()
         lock.unlock()
         for (pid, holder) in all.sorted(by: { $0.key < $1.key }) {
+            // A silent app (it left a request unanswered) keeps its agent: removal would stop its
+            // main thread, and tearing the agent down would drop the restores Quit and Off just
+            // queued in its port. The agent runs them when the app recovers; the next launch
+            // adopts it. A silent adoption has no base yet, and its agent stays all the same.
+            if holder.client.silentSince != nil {
+                log("agent kept \(pid): unanswered; its queued restores run when it answers")
+                continue
+            }
             if let base = holder.base {
-                // A silent app (it left a request unanswered) keeps its agent: removal would stop its
-                // main thread, and tearing the agent down would drop the restores Quit and Off just
-                // queued in its port. The agent runs them when the app recovers; the next launch
-                // adopts it.
-                if holder.client.silentSince != nil {
-                    log("agent kept \(pid): unanswered; its queued restores run when it answers")
-                    continue
-                }
                 let began = Self.now()
                 holder.client.removeAgent(base: base)
                 let took = Self.milliseconds(since: began)
