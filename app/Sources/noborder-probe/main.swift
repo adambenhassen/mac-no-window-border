@@ -280,6 +280,12 @@ case "agent-silence":
     step("adopt2", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     signalHost(SIGCONT)
     untilAnswered("adopted", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    // Removal needs the host parked (idle in its run loop): the adopted apply just ran, so let it
+    // settle — up to 3 s — before the engine removes the agent.
+    if let main = task.mainThread() {
+        var waits = 0
+        while waits < 30, task.parkState(of: main) != .parked { usleep(100_000); waits += 1 }
+    }
     relaunched.shutdown()
 case "agent-install":
     // P1a blob install: the installer writes the two pages (code RX, state RW) and runs the
