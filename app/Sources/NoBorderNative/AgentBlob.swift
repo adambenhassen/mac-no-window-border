@@ -256,9 +256,9 @@ public enum AgentBlob {
     // mutation bookkeeping; the per-window op table. Rows are 128 bytes: the desired state,
     // the done state, and the originals captured at the row's FIRST execution (never
     // overwritten — codex P1b verdict), with object identity. Restore without capture mutates
-    // nothing. A full table reuses an apply row only when its window is gone, and a completed
-    // restore row while its window still exists (it is already back to normal); otherwise it
-    // refuses new work.
+    // nothing. A full table reuses a non-pending row that serves nothing (a completed restore,
+    // or an apply row whose window is gone); a nested apply answers deferred; otherwise
+    // table-full.
     public static let selWindowSlot = 472     // windowWithWindowNumber:
     public static let selShadowSlot = 480     // setHasShadow:
     public static let selHasShadowSlot = 488  // hasShadow

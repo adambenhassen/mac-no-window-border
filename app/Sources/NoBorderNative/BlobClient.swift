@@ -426,8 +426,9 @@ public final class BlobClient: @unchecked Sendable {
     public private(set) var lastOpStage: String?
 
     /// One apply (`apply`) or restore op for the window, answered by its gen-matched ACK. nil = no
-    /// answer; `.deferred` is a real answer: the agent self-completes the row through its wake
-    /// timer.
+    /// answer; `.deferred` is a real answer: usually the row is pending and the agent completes it
+    /// through its wake timer; a nested deferral has no row, and the engine asks again on a later
+    /// scan.
     public func op(apply: Bool, wid: UInt32, buttons: UInt64 = 0) -> Status? {
         request(id: apply ? 3001 : 3002, mode: apply ? 1 : 2, wid: wid, buttons: buttons)
     }
@@ -449,7 +450,8 @@ public final class BlobClient: @unchecked Sendable {
     }
 
     /// One request, answered by its gen-matched ACK. nil = no answer; `.deferred` is a real
-    /// answer: the row is pending in the agent and self-completes through the wake timer (P1c).
+    /// answer: usually the row is pending and the agent completes it through the wake timer (P1c);
+    /// a nested deferral has no row, and the engine asks again on a later scan.
     private func request(id: UInt32, mode: UInt32, wid: UInt32, buttons: UInt64) -> Status? {
         // Planted (sandbox) agents have no HELLO session: send straight over the planted channel
         // with our receive port as the reply (the blob ACKs there), session 0. Bootstrap agents

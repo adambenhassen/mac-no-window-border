@@ -31,6 +31,7 @@ install() {  # install <pid> [sink]; $2: explicit sink (a second host's install 
     grep -q "refused: entry-not-parked" $sink || break
     sleep 1
   done
+  (( try > 1 )) && echo "note: install needed $try tries (host busy: entry-not-parked)"
   cat $sink
 }
 entry() {  # entry <probe verb> <args…>: one probe entry into the host. A host still busy from the
@@ -42,6 +43,7 @@ entry() {  # entry <probe verb> <args…>: one probe entry into the host. A host
     grep -q "not-parked" $out/entry.out || break
     sleep 0.5
   done
+  (( try > 1 )) && echo "note: $1 needed $try tries (host busy: not-parked)"
   cat $out/entry.out
 }
 base_of() { grep -o 'base=0x[0-9a-f]*' $out/install.out | sed 's/base=0x//'; }

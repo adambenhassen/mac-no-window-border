@@ -494,7 +494,8 @@ final class AgentBlobTests: XCTestCase {
     /// Op-table row eviction: when an apply finds no free row it reuses a finished row rather than
     /// refusing, so a shared `initRow` clears the fields a reused row would carry over stale —
     /// rowObject and rowAppShadow (both stored through the row cursor x2). The eviction scan reads
-    /// rowOp looking for a completed restore.
+    /// rowOp: it reuses a completed restore or an apply row whose window is gone (see
+    /// testAFullTableReusesTheRowOfAGoneWindow).
     func testEvictionInitClearsStaleRowFields() {
         let built = AgentBlob.build(pid: 31)
         let cb = built.code[built.cbOff / 4..<built.cbOff / 4 + built.cbWordCount]
