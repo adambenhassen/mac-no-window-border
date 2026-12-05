@@ -2,7 +2,7 @@
 # P1b op-path acceptance. tests/hostapp only — NEVER a live app.
 # apply/restore through the blob's CFMachPort source callback: pixel parity with the
 # shipped remote-exec path (e2e.sh's pxband verdicts), the codex status matrix
-# (applied/restored/not-found/deferred/superseded/unsupported/table-full/no-original),
+# (applied/restored/not-found/deferred/superseded/unsupported/gone-window row reuse/no-original),
 # latest-wins generations, deferral by starvation (tracking pump), ACK-to-departed-tool,
 # and 1000 sends with no growth in the target's vmmap regions.
 set -u
@@ -36,7 +36,7 @@ pxverdict() { # pxverdict <pid> <wid> <pngA> <pngB> -> rows_with_diff number
 }
 
 echo "== (1) install =="
-run_host plain
+run_host plain trackingsig
 st=$($probe park $HP); [[ $st == *parked* || $st == *running* ]] || { echo "FAIL host not up: $st"; exit 1; }
 install $HP | grep -q "result=ok.*ready=1" && echo "PASS install: $(grep -o 'result=[a-z]* ready=[0-9]*' $out/install.out)" \
   || { echo "FAIL install: $(cat $out/install.out)"; fail=1; }
@@ -99,35 +99,59 @@ WID2=$(awk '{print $2}' $out/host.plain.out | sed -n 2p)
 op $HP apply $WID2 0 1 | grep -q "status=1" || { echo "FAIL apply wid2"; fail=1; }
 row2=$($probe agent-rows $HP $BASE | grep "wid=$WID2 ")
 echo "  row: $row2"
-echo "$row2" | grep -q "flags=3" && echo "PASS flags exact after apply+capture: 3 (no bit-math underflow)" \
+echo "$row2" | grep -q "flags=7" && echo "PASS flags exact after apply+capture: 7 (occupied, captured, decoration known)" \
   || { echo "FAIL flags not exact: $row2"; fail=1; }
 echo "$row2" | grep -q "origShadow=1" && echo "PASS captured shadow is the REAL original (1)" \
   || { echo "FAIL shadow original not captured: $row2"; fail=1; }
 # the pending marker exactly once (flags 9, never 17): two ops landing in the tracking pump
-kill -USR1 $HP
+kill -USR1 $HP; sleep 0.3
 s1=$(op $HP apply $WID2 7 1 | status_of); s2=$(op $HP apply $WID2 0 1 | status_of)
 row2=$($probe agent-rows $HP $BASE | grep "wid=$WID2 ")
 echo "  mid-pump statuses: $s1 $s2; row: $row2"
-echo "$row2" | grep -q "flags=9" && echo "PASS pending marked exactly once: flags=9" \
-  || { echo "$row2" | grep -q "flags=3" && echo "note: ops delivered post-session (starvation), flags=3" \
+[[ $s1 == (1|4) && $s2 == (1|4) ]] && echo "PASS both pump ops answered: $s1 $s2" \
+  || { echo "FAIL pump ops: $s1 $s2"; fail=1; }
+echo "$row2" | grep -q "flags=15" && echo "PASS pending marked exactly once: flags=15" \
+  || { echo "$row2" | grep -q "flags=7" && echo "note: ops delivered post-session (starvation), flags=7" \
        || { echo "FAIL pending flags: $row2"; fail=1; }; }
 sleep 4
 op $HP restore $WID2 1 | grep -q "status=2" && echo "PASS restore after the pump round" || { echo "FAIL restore after pump"; fail=1; }
 row2=$($probe agent-rows $HP $BASE | grep "wid=$WID2 ")
-echo "$row2" | grep -q "flags=3" && echo "PASS pending cleared, flags back to 3" \
+echo "$row2" | grep -q "flags=7" && echo "PASS pending cleared, flags back to 7" \
   || { echo "FAIL flags after clear: $row2"; fail=1; }
 
-echo "== (5) status matrix: not-found, no-original, table-full =="
+echo "== (5) status matrix: not-found, no-original, a full table of gone windows =="
 op $HP apply 999999 0 1 | grep -q "status=3 (not-found)" && echo "PASS bogus wid -> not-found" || { echo "FAIL not-found: $(tail -1 $out/ops.log)"; fail=1; }
 op $HP restore 999998 1 | grep -q "status=8 (no-original)" && echo "PASS restore unapplied wid -> no-original" || { echo "FAIL no-original: $(tail -1 $out/ops.log)"; fail=1; }
-for i in $(seq 1 14); do op $HP apply $((900000+i)) 0 1 > /dev/null; done
-op $HP apply 999916 0 1 | grep -q "status=7 (table-full)" && echo "PASS 17th distinct wid -> table-full" || { echo "FAIL table-full: $(tail -1 $out/ops.log)"; fail=1; }
+# A full table of rows whose windows are gone must not keep real windows out (2026-12-05: a
+# not-found apply kept its row forever). Both real windows hold live apply rows (rows 0 and 1), so
+# every eviction scan meets them first: they must be kept, and only gone windows' rows reused.
+op $HP apply $WID 0 1 | grep -q "status=1 (applied)" || { echo "FAIL apply wid before the fill"; fail=1; }
+op $HP apply $WID2 0 1 | grep -q "status=1 (applied)" || { echo "FAIL apply wid2 before the fill"; fail=1; }
+nf=0
+for i in $(seq 1 15); do op $HP apply $((900000+i)) 0 1 | grep -q "status=3 (not-found)" && nf=$((nf+1)); done
+[[ $nf -eq 15 ]] && echo "PASS 15 missing wids -> not-found (gone windows' rows reused)" \
+  || { echo "FAIL missing wids answered not-found: $nf/15"; fail=1; }
+op $HP apply 999916 0 1 | grep -q "status=3 (not-found)" && echo "PASS 17th missing wid -> not-found" \
+  || { echo "FAIL 17th missing wid: $(tail -1 $out/ops.log)"; fail=1; }
+rows=$($probe agent-rows $HP $(base_of))
+echo "$rows" | grep -q "wid=$WID op=1 " && echo "$rows" | grep -q "wid=$WID2 op=1 " \
+  && echo "PASS live windows keep their rows through the fill" \
+  || { echo "FAIL a live window lost its row: $(echo "$rows" | grep -E "wid=($WID|$WID2) ")"; fail=1; }
+op $HP restore $WID 1 | grep -q "status=2 (restored)" && echo "PASS real window restores after the fill" \
+  || { echo "FAIL real window restore: $(tail -1 $out/ops.log)"; fail=1; }
+op $HP restore $WID2 1 | grep -q "status=2 (restored)" || { echo "FAIL restore wid2 after the fill"; fail=1; }
+op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && echo "PASS real window applies after the fill" \
+  || { echo "FAIL real window apply after the fill: $(tail -1 $out/ops.log)"; fail=1; }
+op $HP restore $WID 1 > /dev/null
 $probe run $HP $WID restored | grep -q "result=ok" && echo "PASS host responsive after full table" || { echo "FAIL responsive after full table"; fail=1; }
 
 echo "== (6) deferral by starvation: ops during the tracking pump =="
-kill -USR1 $HP   # one ~2 s NSMenuTrackingMode session (the tool's handshake+ACK ride out it)
-op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && echo "PASS op during pump: delivered after the session (applied)" \
-  || { echo "FAIL op during pump: $(tail -1 $out/ops.log)"; fail=1; }
+kill -USR1 $HP; sleep 0.3   # one ~2 s NSMenuTrackingMode session (the tool's handshake+ACK ride out it)
+c0=$(grep -c "tracking session [0-9]* done" $out/host.plain.out)
+op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && sd=1 || sd=0
+c1=$(grep -c "tracking session [0-9]* done" $out/host.plain.out)
+[[ $sd -eq 1 && $c1 -gt $c0 ]] && echo "PASS op during pump: answered after the session ended (applied)" \
+  || { echo "FAIL op during pump: applied=$sd sessions $c0 -> $c1: $(tail -1 $out/ops.log)"; fail=1; }
 sleep 3
 op $HP restore $WID 1 | grep -q "status=2 (restored)" && echo "PASS restore after pump" || { echo "FAIL restore after pump"; fail=1; }
 
@@ -139,6 +163,8 @@ HPPL=$HP
 run_host defersig
 WIDD=$(wid_of defersig)
 install $HP $out/install_d.out
+RZPL=$NOBORDER_RZ_NAME   # the first host's agent; restored when this case hands HP back
+export NOBORDER_RZ_NAME=$(grep -oE "serviceName=[^ ]+" $out/install_d.out | head -1 | cut -d= -f2)
 BASED=$(grep -o 'base=0x[0-9a-f]*' $out/install_d.out | sed 's/base=0x//')
 kill -USR1 $HP
 sd=$(op $HP apply $WIDD 0 1 | status_of)
@@ -152,13 +178,14 @@ $probe agent-dump $HP $BASED | grep -o "wakeTimer=0x[0-9a-f]*" | head -1 | grep 
 sleep 4   # the 2 s session ends, the 0.05 s one-shot fires, the drain mutates
 rowd=$($probe agent-rows $HP $BASED | grep "wid=$WIDD ")
 echo "  post-drain row: $rowd"
-echo "$rowd" | grep -q "flags=3" && echo "$rowd" | grep -q "lastStatus=1" && echo "$rowd" | grep -q "origShadow=1" \
-  && echo "PASS drain applied the row: flags=3 lastStatus=1 origShadow=1" || { echo "FAIL drained row: $rowd"; fail=1; }
+echo "$rowd" | grep -q "flags=7" && echo "$rowd" | grep -q "lastStatus=1" && echo "$rowd" | grep -q "origShadow=1" \
+  && echo "PASS drain applied the row: flags=7 lastStatus=1 origShadow=1" || { echo "FAIL drained row: $rowd"; fail=1; }
 $probe agent-dump $HP $BASED | grep -o "wakeTimer=0x[0-9a-f]*" | head -1 | grep -q "0x0" \
   && echo "PASS wake timer released after the drain" || { echo "FAIL wake timer leaked"; fail=1; }
 $probe run $HP $WIDD applied | grep -q "result=ok" && echo "PASS scanner confirms applied after the drain" || { echo "FAIL scanner after drain"; fail=1; }
 op $HP restore $WIDD 1 | grep -q "status=2 (restored)" && echo "PASS restore after the drain" || { echo "FAIL restore after drain"; fail=1; }
 kill -TERM $HP; sleep 1
+export NOBORDER_RZ_NAME=$RZPL
 HP=$HPPL
 
 echo "== (7) 1000 sends, resource stability =="
@@ -216,6 +243,7 @@ r_post=$(regions $HP)
 [[ $r_post -le $r_pre ]] && echo "PASS blob regions released: $r_pre -> $r_post" || { echo "FAIL regions grew: $r_pre -> $r_post"; fail=1; }
 install $HP | grep -q "result=ok.*ready=1" && echo "PASS reinstall after uninstall: $(grep -o 'result=[a-z]* ready=[0-9]*' $out/install.out)" \
   || { echo "FAIL reinstall: $(cat $out/install.out)"; fail=1; }
+export NOBORDER_RZ_NAME=$(grep -oE "serviceName=[^ ]+" $out/install.out | head -1 | cut -d= -f2)   # a reinstall registers a new name
 op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && echo "PASS ops work on the reinstalled agent" || { echo "FAIL ops after reinstall"; fail=1; }
 BASE=$(base_of); $probe agent-uninstall $HP $BASE | grep -q "result=ok" && echo "PASS second uninstall clean" || { echo "FAIL second uninstall"; fail=1; }
 
