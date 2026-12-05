@@ -40,6 +40,16 @@ squared() {  # squared <wid> -> "square=…" field of tests/winpixels for that w
     tests/winpixels build/engine.png
 }
 
+parks() {  # parks <pid>: parked in its run loop within ~3 s — a loaded host is briefly busy, and one
+           # sample decided these checks (flaked at load 10–15, 2026-12-05)
+    local i
+    for i (1 2 3 4 5 6 7 8 9 10); do
+        [[ "$($probe park $1)" == "park $1 parked" ]] && return 0
+        sleep 0.3
+    done
+    return 1
+}
+
 call_key() {  # call_key: ask the app the window's key state, retrying a busy app like the loop does.
               # The answer is in the result word: word=1 is key. Prints the last result and tries.
     local out i
@@ -92,7 +102,7 @@ us=$(print -r -- "$out" | sed -n 's/.*stop_us=\([0-9]*\).*/\1/p')
                                  || note "FAIL fault stop too long or missing: '$out'"
 sleep 2
 kill -0 $host 2>/dev/null && note "PASS app survives a faulting call" || note "FAIL app died from a faulting call"
-[[ "$($probe park $host)" == "park $host parked" ]] && note "PASS app parks again after a fault" \
+parks $host && note "PASS app parks again after a fault" \
                                                     || note "FAIL app does not park again after a fault"
 px=$(squared $maxwid)
 [[ "$px" == square=0* ]] && note "PASS faulting call left the window alone: $px" \
@@ -116,7 +126,7 @@ done
 sleep 1
 kill -0 $host 2>/dev/null && note "PASS app with a 1 ms timer survives the calls" \
                             || note "FAIL app died: the entry raced its wake-up"
-[[ "$($probe park $host)" == "park $host parked" ]] && note "PASS timer app parks afterwards" \
+parks $host && note "PASS timer app parks afterwards" \
                                                     || note "FAIL timer app does not park afterwards"
 px=$(squared $maxwid)
 [[ "$px" == square=0* ]] && note "PASS timer app ends unharmed and unchanged: $px" \
@@ -143,7 +153,7 @@ done
 sleep 1
 kill -0 $host 2>/dev/null && note "PASS app survives the race stress" \
                            || note "FAIL app died in the race stress"
-[[ "$($probe park $host)" == "park $host parked" ]] && note "PASS race-stress app parks afterwards" \
+parks $host && note "PASS race-stress app parks afterwards" \
                                                     || note "FAIL race-stress app does not park afterwards"
 stop_host
 
@@ -225,18 +235,26 @@ stop_host
 
 # Review Focus: an app whose main thread never parks must not be touched at all.
 start_host spin
-for _ (1 2 3 4 5 6 7 8 9 10); do      # the app starts spinning 0.5 s after its first draw
-    [[ "$($probe park $host)" == "park $host running" ]] && break
-    sleep 0.3
+spinning=0
+for _ (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 \
+       21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 \
+       41 42 43 44 45 46 47 48 49 50); do   # up to 10 s: it prints "spinning" as its spin begins
+    grep -qx spinning build/hostapp.out && { spinning=1; break; }
+    sleep 0.2
 done
-out=$($probe run $host $maxwid applied)
-case "$out" in
-    "result=not-parked stop_us=0") note "PASS engine defers an app that never parks: $out" ;;
-    *) note "FAIL engine defers an app that never parks: $out" ;;
-esac
-px=$(squared $maxwid)
-[[ "$px" == square=0* ]] && note "PASS app that never parks is untouched: $px" \
-                         || note "FAIL app that never parks is untouched: $px"
+parked=$($probe park $host)
+if (( spinning )) && [[ "$parked" == "park $host running" ]]; then
+    out=$($probe run $host $maxwid applied)
+    case "$out" in
+        "result=not-parked stop_us=0") note "PASS engine defers an app that never parks: $out" ;;
+        *) note "FAIL engine defers an app that never parks: $out" ;;
+    esac
+    px=$(squared $maxwid)
+    [[ "$px" == square=0* ]] && note "PASS app that never parks is untouched: $px" \
+                             || note "FAIL app that never parks is untouched: $px"
+else
+    note "FAIL never-parks setup: spinning=$spinning $parked"
+fi
 stop_host
 
 exit $fail

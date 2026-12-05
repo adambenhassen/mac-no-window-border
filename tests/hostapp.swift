@@ -121,6 +121,10 @@ hup.resume()
 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: spin)  // after the first draw
 if CommandLine.arguments.contains("spin") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {   // after the first draw
+        // tests/engine.sh waits for this line: a host that is merely busy (not yet spinning) also
+        // samples as running, and the engine would then serve it.
+        print("spinning")
+        fflush(stdout)
         while true { spinCount &+= 1 }    // a hard spin; the counter keeps the optimiser away
     }
 }
