@@ -34,12 +34,49 @@ public final class BlobClient: @unchecked Sendable {
         helloDone && agentToken == ours
     }
 
-    /// Whether the agent's live session is this client's: read through the task port, no stop.
+    /// The token of the session the agent last registered: read through the task port, no stop.
+    private var agentToken: UInt64? {
+        agentBase.flatMap { task.readWord(at: $0 &+ UInt64(AgentBlob.pageSize + AgentBlob.tokenSlot)) }
+    }
+
+    /// Whether the agent's live session is this client's.
     private var sessionLive: Bool {
-        let token = agentBase.flatMap {
-            task.readWord(at: $0 &+ UInt64(AgentBlob.pageSize + AgentBlob.tokenSlot))
+        Self.reusesSession(helloDone: helloDone, agentToken: agentToken, ours: helloToken)
+    }
+
+    /// The hung-app backoff (2026-12-05, `Silence`): set when a wait for this client's app ended
+    /// with no answer.
+    private var silence = Silence()
+
+    /// When this client's app stopped answering (uptime ns); nil while it answers. The engine says
+    /// the transitions.
+    public var silentSince: UInt64? { silence.since }
+
+    /// Receive everything waiting on the reply port, without waiting. An ACK (3010) or a handshake
+    /// (2003) means the app has run something sent before it went quiet. Every message is destroyed
+    /// (a handshake carries a send right; `mach_msg_destroy` never touches the receive port).
+    private func drainLateAnswers() -> Bool {
+        var any = false
+        while true {
+            var buf = [UInt8](repeating: 0, count: 128)
+            let (kr, id) = buf.withUnsafeMutableBytes { b -> (Int32, Int32) in
+                let header = b.bindMemory(to: mach_msg_header_t.self).baseAddress!
+                let kr = mach_msg(header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, 0, 0)
+                guard kr == KERN_SUCCESS else { return (kr, 0) }
+                let id = header.pointee.msgh_id
+                mach_msg_destroy(header)
+                return (kr, id)
+            }
+            guard kr == KERN_SUCCESS else { return any }
+            if id == 3010 || id == 2003 { any = true }
         }
-        return Self.reusesSession(helloDone: helloDone, agentToken: token, ours: helloToken)
+    }
+
+    /// A HELLO with no wait when the agent's session is another client's (bootstrap agents only):
+    /// the agent registers ours when it runs it, so ops queued behind it pass its session gate.
+    private func reclaimSessionWithoutWaiting() {
+        guard !planted, agentToken != helloToken, connectAgent() else { return }
+        _ = sendHello(timeout: 0)
     }
 
     // The shape-magic sender: one raw thread created before any target work, sending bytes we
@@ -60,6 +97,9 @@ public final class BlobClient: @unchecked Sendable {
     fileprivate var opPlanted = false
     fileprivate var opReply: mach_port_name_t = 0
     fileprivate var opSession: UInt64 = 0
+    /// The next send's timeout (ms): 2000, or 0 for a restore or probe sent to a silent app (a full
+    /// queue drops it rather than wait). Every send sets it.
+    fileprivate var sendTimeout: mach_msg_timeout_t = 2000
     fileprivate var sendRemote: mach_port_name_t = 0   // warm-up: loopback; sends: the agent
     fileprivate var agentRemote: mach_port_name_t = 0
     fileprivate let toolService: String
@@ -174,7 +214,7 @@ public final class BlobClient: @unchecked Sendable {
                     me.krOut = m.withUnsafeMutableBytes { b in
                         mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
                                  MACH_SEND_MSG | MACH_SEND_TIMEOUT, 64, 0,
-                                 mach_port_name_t(MACH_PORT_NULL), 2000, 0)
+                                 mach_port_name_t(MACH_PORT_NULL), me.sendTimeout, 0)
                     }
                 } else {
                     p32(0, 19); p32(4, 96); p32(8, rz); p32(20, 2004); p64(24, token)
@@ -186,7 +226,7 @@ public final class BlobClient: @unchecked Sendable {
                     me.krOut = m.withUnsafeMutableBytes { b in
                         mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
                                  MACH_SEND_MSG | MACH_SEND_TIMEOUT, 96, 0,
-                                 mach_port_name_t(MACH_PORT_NULL), 2000, 0)
+                                 mach_port_name_t(MACH_PORT_NULL), me.sendTimeout, 0)
                     }
                 }
                 me.done.signal()
@@ -258,10 +298,10 @@ public final class BlobClient: @unchecked Sendable {
     private enum AdoptResult { case adopted(UInt64); case absent; case busy }
     /// Try to adopt the agent recorded for this process. `.adopted` when it answers a HELLO (drive it,
     /// no second install). `.absent` when there is no record, the pid was reused, its name no longer
-    /// resolves, or its port is dead (a failed SEND) — the agent is gone, so the record is dropped and
-    /// the caller installs fresh. `.busy` when the name resolved and the SEND succeeded but the
-    /// handshake did not complete — the helper is alive but backlogged, so the caller must retry, never
-    /// reinstall. The send-vs-receive split is the live-but-busy / truly-gone distinction.
+    /// resolves, or its port is dead (a failed SEND that did not time out) — the agent is gone, so the
+    /// record is dropped and the caller installs fresh. `.busy` when the handshake did not complete,
+    /// or the SEND timed out on the agent's full queue — the helper is alive but backlogged, so the
+    /// caller must retry, never reinstall. While the app is silent (`Silence`) a retry never waits.
     private func attemptAdopt() -> AdoptResult {
         guard let rec = AgentRegistry.record(for: pid) else { lastAdoptReason = "no-record"; return .absent }
         let live = Self.procStart(pid)
@@ -271,17 +311,42 @@ public final class BlobClient: @unchecked Sendable {
         }
         rzService = rec.service
         agentBase = rec.base
+        // Hung-app backoff: once the agent left a HELLO unanswered, ask again only without waiting.
+        // A late answer means the app answers again (the HELLO below is then quick); a due recheck
+        // sends a HELLO with no wait; otherwise the agent is still busy, at once.
+        if silence.since != nil {
+            if drainLateAnswers() {
+                silence.answered()
+            } else {
+                let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                if silence.step(lateAnswer: false, isRestore: false, wid: 0, now: now) == .probe {
+                    silence.probed(at: now)
+                    if connectAgent() { _ = sendHello(timeout: 0) }
+                }
+                forgetAgent()
+                lastAdoptReason = "busy:silent"
+                return .busy
+            }
+        }
         if hello() { adopted = true; lastInstallFailure = nil; lastAdoptReason = "adopted"; return .adopted(rec.base) }
         let stage = lastOpStage ?? ""
-        rzService = nil; agentBase = nil
-        if agentRemote != 0 { mach_port_deallocate(mach_task_self_, agentRemote) }
-        agentRemote = 0; rzSend = 0; sendRemote = 0
-        // Only a completed SEND with no good handshake means alive-but-busy; a connect or send failure
-        // ("rz-not-found", "hello-send=…") means the registration or port is gone.
-        if stage.hasPrefix("handshake-") { lastAdoptReason = "busy:\(stage)"; return .busy }
+        forgetAgent()
+        // A completed SEND with no good handshake, or a SEND that timed out on a full queue, means
+        // alive-but-busy; a connect or other send failure ("rz-not-found", "hello-send=…") means the
+        // registration or port is gone.
+        if stage.hasPrefix("handshake-") || stage == "hello-send=\(MACH_SEND_TIMED_OUT)" {
+            lastAdoptReason = "busy:\(stage)"; return .busy
+        }
         lastAdoptReason = "absent:\(stage)"
         AgentRegistry.remove(pid: pid)
         return .absent
+    }
+
+    /// Drop an adopt attempt's look-up: the next attempt resolves the name again.
+    private func forgetAgent() {
+        rzService = nil; agentBase = nil
+        if agentRemote != 0 { mach_port_deallocate(mach_task_self_, agentRemote) }
+        agentRemote = 0; rzSend = 0; sendRemote = 0
     }
     /// Record a successful bootstrap install so a later controller can adopt this agent instead of
     /// stacking a second one. Best-effort; a registry that cannot be written just loses the barrier.
@@ -418,26 +483,33 @@ public final class BlobClient: @unchecked Sendable {
             Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
             return false
         }
-        sendBytes = [UInt8](repeating: 0, count: 96)
-        isOp = false
-        withUnsafeBytes(of: helloToken) { sendBytes.replaceSubrange(24..<32, with: $0) }
-        // HELLO v2: the service name at 32 (the agent looks it up in its own namespace and
-        // answers the COMPLEX handshake there).
-        let nameBytes = Array(toolService.utf8)
-        sendBytes.replaceSubrange(32..<(32 + nameBytes.count), with: nameBytes)
-        go.signal(); done.wait()
-        guard krOut == KERN_SUCCESS else {
-            lastOpStage = "hello-send=\(krOut)"
+        let sent = sendHello(timeout: 2000)
+        guard sent == KERN_SUCCESS else {
+            lastOpStage = "hello-send=\(sent)"
+            if Silence.means(sent) { silence.unanswered(at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
             Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
             return false
         }
+        // The handshake, within 5 s. A late ACK (3010) — a request the app ran after it went quiet —
+        // can arrive first: skip it rather than fail the HELLO on it (`handshake-bad id=3010`).
         var buf = [UInt8](repeating: 0, count: 128)
-        let kr = buf.withUnsafeMutableBytes { b in
-            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
-                     MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, 5000, 0)
+        var kr: Int32 = MACH_RCV_TIMED_OUT
+        let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        while clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 5_000_000_000 {
+            buf = [UInt8](repeating: 0, count: 128)
+            kr = buf.withUnsafeMutableBytes { b in
+                mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
+                         MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, 500, 0)
+            }
+            let lateAck = kr == KERN_SUCCESS
+                && buf.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: 20, as: Int32.self) }) == 3010
+            if kr == KERN_SUCCESS && !lateAck { break }
+            if kr != KERN_SUCCESS && kr != MACH_RCV_TIMED_OUT { break }
+            kr = MACH_RCV_TIMED_OUT
         }
         guard kr == KERN_SUCCESS else {
             lastOpStage = "handshake-rcv=\(kr)"
+            if Silence.means(kr) { silence.unanswered(at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
             Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
             return false
         }
@@ -451,8 +523,22 @@ public final class BlobClient: @unchecked Sendable {
             return false
         }
         helloDone = true
+        silence.answered()
         Diagnostics.debug("agent hello \(pid): session \(String(helloToken, radix: 16))")
         return true
+    }
+
+    /// Send the HELLO: the token at 24 and, HELLO v2, the service name at 32 (the agent looks it up
+    /// in its own namespace and answers the COMPLEX handshake there). Answers the send's kr.
+    private func sendHello(timeout: mach_msg_timeout_t) -> Int32 {
+        sendBytes = [UInt8](repeating: 0, count: 96)
+        isOp = false
+        withUnsafeBytes(of: helloToken) { sendBytes.replaceSubrange(24..<32, with: $0) }
+        let nameBytes = Array(toolService.utf8)
+        sendBytes.replaceSubrange(32..<(32 + nameBytes.count), with: nameBytes)
+        sendTimeout = timeout
+        go.signal(); done.wait()
+        return krOut
     }
 
     /// Where the last failed op stopped: the engine's diagnostic says which link broke —
@@ -469,7 +555,7 @@ public final class BlobClient: @unchecked Sendable {
 
     /// The window's `isKeyWindow`, asked of the agent: `.isKey`, `.notKey`, `.notFound`, or nil
     /// for no answer. The agent answers in its run loop: no thread entry. Only for an agent that
-    /// `readsKeys` — an older one drops the request, and the ACK wait runs its full 5 s.
+    /// `readsKeys` — an older one drops the request: the ACK wait runs its full 5 s once, then the client holds requests (`Silence`).
     public func keyRead(wid: UInt32) -> Status? {
         request(id: 3003, mode: 3, wid: wid, buttons: 0)
     }
@@ -487,33 +573,57 @@ public final class BlobClient: @unchecked Sendable {
     /// answer: usually the row is pending and the agent completes it through the wake timer (P1c);
     /// a nested deferral has no row, and the engine asks again on a later scan.
     private func request(id: UInt32, mode: UInt32, wid: UInt32, buttons: UInt64) -> Status? {
-        // Planted (sandbox) agents have no HELLO session: send straight over the planted channel
-        // with our receive port as the reply (the blob ACKs there), session 0. Bootstrap agents
-        // register the session with HELLO first (hello() names its own failure stage).
-        if planted {
-            sendRemote = plantedCtrlSend
-            opPlanted = true
-            opReply = toolRcv
-            opSession = 0
-        } else {
-            // The session persists in the agent (tokenSlot, toolPortSlot): say HELLO only when it
-            // is not ours — its HELLO runs bootstrap_look_up on the app's main thread.
-            guard sessionLive || hello() else { return nil }
-            opPlanted = false
-            opSession = helloToken
+        // Hung-app backoff (`Silence`): once the app leaves a wait unanswered, a late answer on the
+        // reply port resumes it; until then nothing waits — applies and key reads answer nil at once,
+        // a due recheck sends a probe, and a restore is queued once.
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let late = silence.since != nil && drainLateAnswers()
+        let step = silence.step(lateAnswer: late, isRestore: id == 3002, wid: wid, now: now)
+        if late { silence.answered() }
+        switch step {
+        case .hold:
+            lastOpStage = "silent"
+            return nil
+        case .queueRestore:
+            // Quit and Off restore every applied window: the app runs this one when it recovers. The
+            // agent drops an op whose session is not its last HELLO's: when another client took the
+            // session, a HELLO goes first, unanswered. Marked queued only once it is in the queue.
+            reclaimSessionWithoutWaiting()
+            pointAtAgent()
+            if sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 0).kr == KERN_SUCCESS {
+                silence.queued(wid)
+            }
+            lastOpStage = "silent"
+            return nil
+        case .probe:
+            // Ask without waiting; the answer, when the app runs it, is a late answer the drain sees.
+            // A key read (one getter on the app's main thread) when the session is ours — a planted
+            // agent's op always carries our reply port; otherwise a HELLO, whose handshake comes to
+            // our port whoever held the session (it runs a bootstrap look-up on the app's main thread).
+            silence.probed(at: now)
+            if planted || (agentToken == helloToken && readsKeys) {
+                pointAtAgent()
+                _ = sendOp(id: 3003, mode: 3, wid: wid, buttons: 0, timeout: 0)
+            } else if connectAgent() {
+                _ = sendHello(timeout: 0)
+            }
+            lastOpStage = "silent"
+            return nil
+        case .proceed:
+            break
         }
-        let gen = UInt64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
-        sendBytes = [UInt8](repeating: 0, count: 64)
-        isOp = true
-        opId = id
-        opMode = mode
-        opGen = gen
-        opWid = UInt64(wid)
-        opButtons = buttons
-        go.signal(); done.wait()
-        guard krOut == KERN_SUCCESS else {
+        // Bootstrap agents register the session with HELLO first (hello() names its own failure
+        // stage). The session persists in the agent (tokenSlot, toolPortSlot): say HELLO only when
+        // it is not ours — its HELLO runs bootstrap_look_up on the app's main thread.
+        if !planted {
+            guard sessionLive || hello() else { return nil }
+        }
+        pointAtAgent()
+        let (gen, kr) = sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 2000)
+        guard kr == KERN_SUCCESS else {
             helloDone = false
-            lastOpStage = "op-send=\(krOut)"
+            lastOpStage = "op-send=\(kr)"
+            if Silence.means(kr) { silence.unanswered(at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
             return nil
         }
         let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -530,12 +640,45 @@ public final class BlobClient: @unchecked Sendable {
             guard ackGen == gen else { continue }
             let status = ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
             lastOpStage = nil
+            silence.answered()
             guard let answer = Status(rawValue: status) else { helloDone = false; return nil }
             return answer
         }
         helloDone = false
         lastOpStage = "no-ack"
+        silence.unanswered(at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         return nil
+    }
+
+    /// Address the op. Planted (sandbox) agents have no HELLO session: the planted channel, our
+    /// receive port as the reply (the blob ACKs there), session 0. Bootstrap agents take the HELLO
+    /// token as the session and ACK to their HELLO-registered port.
+    private func pointAtAgent() {
+        if planted {
+            sendRemote = plantedCtrlSend
+            opPlanted = true
+            opReply = toolRcv
+            opSession = 0
+        } else {
+            opPlanted = false
+            opSession = helloToken
+        }
+    }
+
+    /// Hand one op to the sender thread: answers the op's generation and the send's kr.
+    private func sendOp(id: UInt32, mode: UInt32, wid: UInt32, buttons: UInt64,
+                        timeout: mach_msg_timeout_t) -> (gen: UInt64, kr: Int32) {
+        let gen = UInt64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+        sendBytes = [UInt8](repeating: 0, count: 64)
+        isOp = true
+        opId = id
+        opMode = mode
+        opGen = gen
+        opWid = UInt64(wid)
+        opButtons = buttons
+        sendTimeout = timeout
+        go.signal(); done.wait()
+        return (gen, krOut)
     }
 
     /// The last `removeAgent`'s outcome (nil = clean deallocate). A non-nil value is either a real
