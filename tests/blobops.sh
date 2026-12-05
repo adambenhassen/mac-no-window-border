@@ -33,6 +33,17 @@ install() {  # install <pid> [sink]; $2: explicit sink (a second host's install 
   done
   cat $sink
 }
+entry() {  # entry <probe verb> <args…>: one probe entry into the host. A host still busy from the
+  # op before answers not-parked and nothing ran (measured 2026-12-05: about one run in three):
+  # try again, as the app does, and keep the last answer in $out/entry.out for the FAIL line.
+  local try
+  for try in 1 2 3 4 5; do
+    $probe "$@" > $out/entry.out 2>&1
+    grep -q "not-parked" $out/entry.out || break
+    sleep 0.5
+  done
+  cat $out/entry.out
+}
 base_of() { grep -o 'base=0x[0-9a-f]*' $out/install.out | sed 's/base=0x//'; }
 op() {  # op <pid> <verb> <wid> [buttons] [reps]
   $tool $1 op $2 $3 ${4-} ${5-1} | tee -a $out/ops.log | tail -1
@@ -81,11 +92,11 @@ op $HP key 999997 1 | grep -q "status=3 (not-found)" && echo "PASS key read bogu
 echo "== (3) buttons parity with the shipped set =="
 op $HP apply $WID 7 1 | grep -q "status=1 (applied)" && echo "PASS apply buttons=7" || { echo "FAIL apply buttons"; fail=1; }
 sleep 1
-$probe run $HP $WID buttons-hidden | grep -q "result=ok" && echo "PASS scanner reads the blob's buttons-hidden apply" \
-  || { echo "FAIL scanner buttons-hidden"; fail=1; }
+entry run $HP $WID buttons-hidden | grep -q "result=ok" && echo "PASS scanner reads the blob's buttons-hidden apply" \
+  || { echo "FAIL scanner buttons-hidden: $(tail -1 $out/entry.out)"; fail=1; }
 op $HP restore $WID 1 | grep -q "status=2 (restored)" && echo "PASS restore buttons" || { echo "FAIL restore buttons"; fail=1; }
 sleep 1
-$probe run $HP $WID restored | grep -q "result=ok" && echo "PASS scanner reads restored" || { echo "FAIL scanner restored"; fail=1; }
+entry run $HP $WID restored | grep -q "result=ok" && echo "PASS scanner reads restored" || { echo "FAIL scanner restored: $(tail -1 $out/entry.out)"; fail=1; }
 
 echo "== (4) generations: duplicate and superseded =="
 g=$(date +%s)000
@@ -101,7 +112,7 @@ grep -q "ack_gen=gen" $out/g2.out 2>/dev/null; true
 $tool $HP op restore $WID 1 > $out/g3.out 2>&1
 gen3=$(grep -o 'gen=[0-9]*' $out/g3.out | head -1 | cut -d= -f2)
 [[ $gen1 -gt 1 && $gen3 -gt 1 ]] && echo "PASS gens monotonic ($gen1 < $gen3)" || echo "note gens: $gen1 $gen3"
-$probe run $HP $WID restored | grep -q "result=ok" && echo "PASS window restored after gen churn" || { echo "FAIL after gen churn"; fail=1; }
+entry run $HP $WID restored | grep -q "result=ok" && echo "PASS window restored after gen churn" || { echo "FAIL after gen churn: $(tail -1 $out/entry.out)"; fail=1; }
 
 echo "== (5b) row state: exact flags, real captured originals, gated getters =="
 BASE=$(base_of)
@@ -153,14 +164,8 @@ op $HP restore $WID2 1 | grep -q "status=2 (restored)" || { echo "FAIL restore w
 op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && echo "PASS real window applies after the fill" \
   || { echo "FAIL real window apply after the fill: $(tail -1 $out/ops.log)"; fail=1; }
 op $HP restore $WID 1 > /dev/null
-# The probe's entry needs the main thread idle within 0.25 s, and the ops above leave AppKit
-# re-compositing for a moment (measured 2026-12-05: not-parked once, 1 s after a restore), so
-# responsive means it parks within a few tries; a wedged host never does.
-for try in 1 2 3 4 5; do
-  $probe run $HP $WID restored > $out/resp.out 2>&1; grep -q "result=ok" $out/resp.out && break; sleep 0.5
-done
-grep -q "result=ok" $out/resp.out && echo "PASS host responsive after full table (try $try)" \
-  || { echo "FAIL responsive after full table: $(tail -1 $out/resp.out)"; fail=1; }
+entry run $HP $WID restored | grep -q "result=ok" && echo "PASS host responsive after full table" \
+  || { echo "FAIL responsive after full table: $(tail -1 $out/entry.out)"; fail=1; }
 
 echo "== (6) deferral by starvation: ops during the tracking pump =="
 kill -USR1 $HP; sleep 0.3   # one ~2 s NSMenuTrackingMode session (the tool's handshake+ACK ride out it)
@@ -199,7 +204,7 @@ echo "$rowd" | grep -q "flags=7" && echo "$rowd" | grep -q "lastStatus=1" && ech
   && echo "PASS drain applied the row: flags=7 lastStatus=1 origShadow=1" || { echo "FAIL drained row: $rowd"; fail=1; }
 $probe agent-dump $HP $BASED | grep -o "wakeTimer=0x[0-9a-f]*" | head -1 | grep -q "0x0" \
   && echo "PASS wake timer released after the drain" || { echo "FAIL wake timer leaked"; fail=1; }
-$probe run $HP $WIDD applied | grep -q "result=ok" && echo "PASS scanner confirms applied after the drain" || { echo "FAIL scanner after drain"; fail=1; }
+entry run $HP $WIDD applied | grep -q "result=ok" && echo "PASS scanner confirms applied after the drain" || { echo "FAIL scanner after drain: $(tail -1 $out/entry.out)"; fail=1; }
 op $HP restore $WIDD 1 | grep -q "status=2 (restored)" && echo "PASS restore after the drain" || { echo "FAIL restore after drain"; fail=1; }
 kill -TERM $HP; sleep 1
 export NOBORDER_RZ_NAME=$RZPL
@@ -218,7 +223,7 @@ okA=$(grep -c "status=1 (applied)" $out/b500.out); okR=$(grep -c "status=2 (rest
 r1=$(regions $HP)
 [[ $r1 -le $((r0 + 2)) ]] && echo "PASS vmmap regions stable across 1000 sends: $r0 -> $r1" \
   || { echo "FAIL vmmap regions grew: $r0 -> $r1"; fail=1; }
-$probe run $HP $WID applied | grep -q "result=ok" && echo "PASS scanner runs on the post-stress host" || { echo "FAIL post-stress scanner"; fail=1; }
+entry run $HP $WID applied | grep -q "result=ok" && echo "PASS scanner runs on the post-stress host" || { echo "FAIL post-stress scanner: $(tail -1 $out/entry.out)"; fail=1; }
 
 echo "== (8) ACK to a departed tool =="
 ( $tool $HP op apply $WID 0 1 > $out/depart.out 2>&1 & tp=$!; kill $tp 2>/dev/null; wait $tp 2>/dev/null; true )
@@ -245,7 +250,7 @@ op $HP restore $WID 1 | grep -q "status=2 (restored)" && echo "PASS ops work aft
 echo "== (8c) uninstall (P1d): invalidate, releases, pages gone =="
 BASE=$(base_of)
 r_pre=$(regions $HP)
-$probe agent-uninstall $HP $BASE > $out/uninstall.out 2>&1
+entry agent-uninstall $HP $BASE > $out/uninstall.out 2>&1
 grep -q "result=ok" $out/uninstall.out && echo "PASS uninstall result=ok" \
   || { echo "FAIL uninstall: $(cat $out/uninstall.out)"; fail=1; }
 sleep 1
@@ -254,7 +259,7 @@ $probe agent-dump $HP $BASE | grep -q "nil" && echo "PASS blob pages unreadable 
 $tool $HP op apply $WID 0 1 > $out/after_uninstall.out 2>&1
 [[ $? -ne 0 ]] && echo "PASS tool op fails after uninstall (no agent handshake)" \
   || { echo "FAIL op succeeded on an uninstalled target: $(cat $out/after_uninstall.out)"; fail=1; }
-$probe run $HP $WID restored | grep -q "result=ok" && echo "PASS shipped scanner works after uninstall" || { echo "FAIL scanner after uninstall"; fail=1; }
+entry run $HP $WID restored | grep -q "result=ok" && echo "PASS shipped scanner works after uninstall" || { echo "FAIL scanner after uninstall: $(tail -1 $out/entry.out)"; fail=1; }
 st=$($probe park $HP); [[ $st == *parked* ]] && echo "PASS host alive after uninstall" || { echo "FAIL host after uninstall: $st"; fail=1; }
 r_post=$(regions $HP)
 [[ $r_post -le $r_pre ]] && echo "PASS blob regions released: $r_pre -> $r_post" || { echo "FAIL regions grew: $r_pre -> $r_post"; fail=1; }
@@ -262,7 +267,7 @@ install $HP | grep -q "result=ok.*ready=1" && echo "PASS reinstall after uninsta
   || { echo "FAIL reinstall: $(cat $out/install.out)"; fail=1; }
 export NOBORDER_RZ_NAME=$(grep -oE "serviceName=[^ ]+" $out/install.out | head -1 | cut -d= -f2)   # a reinstall registers a new name
 op $HP apply $WID 0 1 | grep -q "status=1 (applied)" && echo "PASS ops work on the reinstalled agent" || { echo "FAIL ops after reinstall"; fail=1; }
-BASE=$(base_of); $probe agent-uninstall $HP $BASE | grep -q "result=ok" && echo "PASS second uninstall clean" || { echo "FAIL second uninstall"; fail=1; }
+BASE=$(base_of); entry agent-uninstall $HP $BASE | grep -q "result=ok" && echo "PASS second uninstall clean" || { echo "FAIL second uninstall: $(tail -1 $out/entry.out)"; fail=1; }
 
 echo "== (9) shutdown =="
 kill -TERM $HP; sleep 1
