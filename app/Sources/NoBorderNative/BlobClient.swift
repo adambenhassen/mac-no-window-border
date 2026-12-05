@@ -97,8 +97,21 @@ public final class BlobClient: @unchecked Sendable {
 
     // The shape-magic sender: one raw thread created before any target work, sending bytes we
     // build with literal sizes and handing back the kr (the tool's pattern verbatim).
-    private let go = DispatchSemaphore(value: 0)
-    private let done = DispatchSemaphore(value: 0)
+    /// The sender thread's share of the client: the hand-off semaphores and the stop flag. The
+    /// thread retains the link, never the client, so a dropped client deinits and its deinit ends
+    /// the thread. (The thread used to hold the client and wait on `go` forever: every client the
+    /// engine replaced leaked its thread and ports — ~5,000 from one refused app in 6.5 h,
+    /// 2026-10-29 log.)
+    private final class SenderLink {
+        let go = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        /// Set by the client's deinit before it signals `go`: the thread exits instead of sending.
+        var stop = false
+        /// The client, unretained. The thread reads it only between `go` and `done`, while the
+        /// client method that signalled `go` holds the client in `done.wait()`.
+        var client: UnsafeMutableRawPointer?
+    }
+    private let link = SenderLink()
     fileprivate var krOut: Int32 = -1
     fileprivate var sendBytes: [UInt8] = []
     fileprivate var isOp = false
@@ -130,8 +143,10 @@ public final class BlobClient: @unchecked Sendable {
         guard let task = try? TargetTask(pid: pid) else { return nil }
         self.task = task
         var bs: mach_port_name_t = 0
-        guard task_get_special_port(mach_task_self_, 4, &bs) == KERN_SUCCESS,
-              task_get_special_port(task.port, 4, &targetBs) == KERN_SUCCESS else { return nil }
+        guard task_get_special_port(mach_task_self_, 4, &bs) == KERN_SUCCESS else { return nil }
+        // A check only: connectAgent takes its own reference when it needs the name.
+        mach_port_deallocate(mach_task_self_, bs)
+        guard task_get_special_port(task.port, 4, &targetBs) == KERN_SUCCESS else { return nil }
         var toolRcv: mach_port_name_t = 0
         guard mach_port_allocate(mach_task_self_, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), &toolRcv) == KERN_SUCCESS,
               mach_port_insert_right(mach_task_self_, toolRcv, toolRcv, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS
@@ -151,7 +166,15 @@ public final class BlobClient: @unchecked Sendable {
     }
 
     deinit {
+        // End the sender thread: it wakes, sees `stop` and exits. No send is in flight — every
+        // send is waited on by the method that asked for it.
+        link.stop = true
+        link.go.signal()
+        // The reply port: its send right, then its receive right — the port itself. An agent that
+        // still holds a send right to it sees a dead port, as after NoBorder quits.
         mach_port_deallocate(mach_task_self_, toolRcv)
+        mach_port_mod_refs(mach_task_self_, toolRcv, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), -1)
+        if targetBs != 0 { mach_port_deallocate(mach_task_self_, targetBs) }
         if rzSend != 0 { mach_port_deallocate(mach_task_self_, rzSend) }
         if plantedCtrlSend != 0 { mach_port_deallocate(mach_task_self_, plantedCtrlSend) }
     }
@@ -215,61 +238,76 @@ public final class BlobClient: @unchecked Sendable {
     private func startSender() {
         let sender: @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? = { raw in
             typealias SwapFn = @convention(c) (mach_port_name_t, mach_port_name_t, UnsafeMutablePointer<mach_port_name_t>) -> Int32
+            // The references the round trip's two mach_thread_self() calls take, released when
+            // the thread ends — else its port name outlives it as a dead name (measured 2026-12-05).
+            var selfRefs = 0
             if let sw = dlsym(dlopen(nil, RTLD_LAZY), "thread_swap_mach_voucher").map({ unsafeBitCast($0, to: SwapFn.self) }) {
                 var v: mach_port_name_t = 0
                 _ = sw(mach_thread_self(), mach_port_name_t(MACH_PORT_NULL), &v)
                 var back: mach_port_name_t = 0
                 _ = sw(mach_thread_self(), v, &back)
+                selfRefs = 2
             }
-            let me = Unmanaged<BlobClient>.fromOpaque(raw).takeUnretainedValue()
-            let token = me.helloToken
+            let link = Unmanaged<SenderLink>.fromOpaque(raw).takeRetainedValue()   // the thread's own
             while true {
-                me.go.wait()
-                // Read the request INSIDE the loop: `connectAgent` sets the destination after
-                // this thread starts (deferring registration to the agent's namespace), and an
-                // op's fields are written per call — a pre-loop capture sends everything to
-                // port 0 in HELLO shape (measured 2026-10-21: agent toolPort stayed 0).
-                let rz = me.sendRemote
-                let isOp = me.isOp
-                let opId = me.opId
-                let mode = me.opMode
-                let gen = me.opGen
-                let wid = me.opWid
-                let buttons = me.opButtons
-                var m = me.sendBytes
-                func p32(_ at: Int, _ v: UInt32) { for i in 0..<4 { m[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
-                func p64(_ at: Int, _ v: UInt64) { for i in 0..<8 { m[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
-                if isOp {
-                    // Planted: bits 0x1413 (remote COPY_SEND, local MAKE_SEND) + the reply port at
-                    // 12, so the agent ACKs back to us; bootstrap: bits 19, no reply port.
-                    let bits: UInt32 = me.opPlanted ? 0x1413 : 19
-                    p32(0, bits); p32(4, 64); p32(8, rz); p32(20, opId)
-                    if me.opPlanted { p32(12, me.opReply) }
-                    p64(24, gen); p64(32, wid); p64(40, UInt64(mode)); p64(48, buttons); p64(56, me.opSession)
-                    me.krOut = m.withUnsafeMutableBytes { b in
-                        mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
-                                 MACH_SEND_MSG | MACH_SEND_TIMEOUT, 64, 0,
-                                 mach_port_name_t(MACH_PORT_NULL), me.sendTimeout, 0)
-                    }
-                } else {
-                    p32(0, 19); p32(4, 96); p32(8, rz); p32(20, 2004); p64(24, token)
-                    // A finite send timeout, not MACH_MSG_TIMEOUT_NONE: this runs on the ScanLoop
-                    // queue, and a HELLO to a busy target whose agent is not draining its port would
-                    // otherwise block the queue forever — a quit then deadlocks on ScanLoop's
-                    // queue.sync and the whole app freezes (measured 2026-10-22: scan stuck, 0% CPU,
-                    // SIGTERM ignored). On timeout hello() fails, the window defers and retries.
-                    me.krOut = m.withUnsafeMutableBytes { b in
-                        mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
-                                 MACH_SEND_MSG | MACH_SEND_TIMEOUT, 96, 0,
-                                 mach_port_name_t(MACH_PORT_NULL), me.sendTimeout, 0)
+                link.go.wait()
+                if link.stop { break }   // the client's deinit
+                // The client only inside this block — its reference ends before `done` releases
+                // the caller, so the client's last release never happens on this thread.
+                do {
+                    let me = Unmanaged<BlobClient>.fromOpaque(link.client!).takeUnretainedValue()
+                    let token = me.helloToken
+                    // Read the request INSIDE the loop: `connectAgent` sets the destination after
+                    // this thread starts (deferring registration to the agent's namespace), and an
+                    // op's fields are written per call — a pre-loop capture sends everything to
+                    // port 0 in HELLO shape (measured 2026-10-21: agent toolPort stayed 0).
+                    let rz = me.sendRemote
+                    let isOp = me.isOp
+                    let opId = me.opId
+                    let mode = me.opMode
+                    let gen = me.opGen
+                    let wid = me.opWid
+                    let buttons = me.opButtons
+                    var m = me.sendBytes
+                    func p32(_ at: Int, _ v: UInt32) { for i in 0..<4 { m[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
+                    func p64(_ at: Int, _ v: UInt64) { for i in 0..<8 { m[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
+                    if isOp {
+                        // Planted: bits 0x1413 (remote COPY_SEND, local MAKE_SEND) + the reply port at
+                        // 12, so the agent ACKs back to us; bootstrap: bits 19, no reply port.
+                        let bits: UInt32 = me.opPlanted ? 0x1413 : 19
+                        p32(0, bits); p32(4, 64); p32(8, rz); p32(20, opId)
+                        if me.opPlanted { p32(12, me.opReply) }
+                        p64(24, gen); p64(32, wid); p64(40, UInt64(mode)); p64(48, buttons); p64(56, me.opSession)
+                        me.krOut = m.withUnsafeMutableBytes { b in
+                            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
+                                     MACH_SEND_MSG | MACH_SEND_TIMEOUT, 64, 0,
+                                     mach_port_name_t(MACH_PORT_NULL), me.sendTimeout, 0)
+                        }
+                    } else {
+                        p32(0, 19); p32(4, 96); p32(8, rz); p32(20, 2004); p64(24, token)
+                        // A finite send timeout, not MACH_MSG_TIMEOUT_NONE: this runs on the ScanLoop
+                        // queue, and a HELLO to a busy target whose agent is not draining its port would
+                        // otherwise block the queue forever — a quit then deadlocks on ScanLoop's
+                        // queue.sync and the whole app freezes (measured 2026-10-22: scan stuck, 0% CPU,
+                        // SIGTERM ignored). On timeout hello() fails, the window defers and retries.
+                        me.krOut = m.withUnsafeMutableBytes { b in
+                            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
+                                     MACH_SEND_MSG | MACH_SEND_TIMEOUT, 96, 0,
+                                     mach_port_name_t(MACH_PORT_NULL), me.sendTimeout, 0)
+                        }
                     }
                 }
-                me.done.signal()
+                link.done.signal()
             }
+            // The thread ends — give back the voucher round trip's thread references.
+            let thread = pthread_mach_thread_np(pthread_self())
+            for _ in 0..<selfRefs { mach_port_deallocate(mach_task_self_, thread) }
+            return nil
         }
+        link.client = Unmanaged.passUnretained(self).toOpaque()
         var tid: pthread_t? = nil
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
-        pthread_create(&tid, nil, sender, ctx)
+        pthread_create(&tid, nil, sender, Unmanaged.passRetained(link).toOpaque())   // the link, retained
+        if let tid { pthread_detach(tid) }   // its stack goes when it exits
         // The loopback warm-up in HELLO shape (the tool's measured sequence, kept verbatim):
         // a local self-allocated port, not the agent.
         var ldst: mach_port_name_t = 0
@@ -279,7 +317,7 @@ public final class BlobClient: @unchecked Sendable {
         sendBytes = [UInt8](repeating: 0, count: 96)
         isOp = false
         sendRemote = ldst
-        go.signal(); done.wait()
+        link.go.signal(); link.done.wait()
         sendRemote = agentRemote
         mach_port_destroy(mach_task_self_, ldst)
     }
@@ -594,7 +632,7 @@ public final class BlobClient: @unchecked Sendable {
         let nameBytes = Array(toolService.utf8)
         sendBytes.replaceSubrange(32..<(32 + nameBytes.count), with: nameBytes)
         sendTimeout = timeout
-        go.signal(); done.wait()
+        link.go.signal(); link.done.wait()
         return krOut
     }
 
@@ -751,7 +789,7 @@ public final class BlobClient: @unchecked Sendable {
         opWid = UInt64(wid)
         opButtons = buttons
         sendTimeout = timeout
-        go.signal(); done.wait()
+        link.go.signal(); link.done.wait()
         return (gen, krOut)
     }
 
