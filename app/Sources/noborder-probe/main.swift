@@ -190,7 +190,8 @@ case "agent-silence":
     // hung: adopting the kept agent waits once, then never, and adopts it — no second install — once
     // the app continues (the reply service registers once per namespace: a second bootstrap_register
     // answers 1101). Each step prints its answer, its time, and the agent port's queue depth (the
-    // kernel's count: what was really sent). Engine lines: "engine: " (phases A–B), "engine2: " (C).
+    // kernel's count: what was really sent). The first message after a stop may be handed to the main
+    // thread waiting in mach_msg and count 0; each later one counts. Engine lines: "engine: " (phases A–B), "engine2: " (C).
     guard args.count == 4, let wid = UInt32(args[3]) else { fail("agent-silence <pid> <wid>") }
     guard let me = Bundle.main.executableURL?.resolvingSymlinksInPath() else { fail("agent-silence: no executable path") }
     let hostPath = me.deletingLastPathComponent().deletingLastPathComponent()
@@ -218,13 +219,20 @@ case "agent-silence":
         let ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1_000_000
         print("agent-silence \(pid) \(label) \(ok ? "answered" : "again") ms=\(ms) depth=\(depth(base))")
     }
-    /// The continued host drains its agent port (its run loop runs again): up to 5 s.
-    func drained(_ base: UInt64) -> Bool {
-        for _ in 0..<100 {
-            if depth(base) == 0 { return true }
-            usleep(50_000)
+    /// Ask until answered — the continued host's run loop runs again — up to 5 s, 100 ms apart. One
+    /// record, with the attempts it took. (An empty queue proves nothing: the first message after a
+    /// stop can be handed to the main thread waiting in mach_msg, counted nowhere.)
+    func untilAnswered(_ label: String, _ base: UInt64, _ answered: () -> Bool) {
+        let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var ok = false
+        var tries = 0
+        while !ok && tries < 50 {
+            tries += 1
+            ok = answered()
+            if !ok { usleep(100_000) }
         }
-        return false
+        let ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1_000_000
+        print("agent-silence \(pid) \(label) \(ok ? "answered" : "again") ms=\(ms) depth=\(depth(base)) tries=\(tries)")
     }
     let engine = AgentEngine(log: { print("engine: \($0)") })
     // The install needs the host parked: a busy host refuses (entry-not-parked, retried after a 2 s
@@ -249,8 +257,7 @@ case "agent-silence":
     usleep(10_500_000)   // past the first recheck (10 s after the unanswered wait), still stopped
     step("probe", base) { engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     signalHost(SIGCONT)
-    print("agent-silence \(pid) drainedA \(drained(base))")
-    step("late", base) { !engine.keyWindows(pid: pid, windows: [wid]).isEmpty }
+    untilAnswered("late", base) { !engine.keyWindows(pid: pid, windows: [wid]).isEmpty }
     // Phase B.
     signalHost(SIGSTOP)
     usleep(100_000)
@@ -272,8 +279,7 @@ case "agent-silence":
     step("adopt1", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     step("adopt2", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     signalHost(SIGCONT)
-    print("agent-silence \(pid) drainedC \(drained(base))")
-    step("adopted", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
+    untilAnswered("adopted", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     relaunched.shutdown()
 case "agent-install":
     // P1a blob install: the installer writes the two pages (code RX, state RW) and runs the

@@ -9,6 +9,8 @@
 # Phase C — NoBorder starts again while the host is hung: adopting the kept agent waits once
 # (the HELLO's handshake), the next attempt returns at once, and after SIGCONT the agent is adopted
 # (`agent adopted`) and applies — never a second `agent installed` — then is removed cleanly.
+# Depths: the first message after a SIGSTOP may be handed to the main thread already waiting in
+# mach_msg and counts 0 (it runs when the host continues); every later message queues and counts +1.
 set -u
 source "${0:A:h}/no-noborder.sh"
 cd "${0:A:h}/.."
@@ -64,42 +66,44 @@ d=$(depth_of baseline)
 [[ $(answer_of baseline) == answered ]] && num $d && (( d == 0 )) && says "engine: applying $HP $WID\$" 1 \
   && echo "PASS baseline: the agent applied the window, its port empty" \
   || { echo "FAIL baseline: $(line_of baseline)"; fail=1; }
-m=$(ms_of first) d=$(depth_of first)
-[[ $(answer_of first) == again ]] && num $m && num $d && (( m >= 4000 && m <= 8000 && d == 1 )) \
-  && echo "PASS phase A: the first apply to the stopped host waits once: ${m} ms, queued" \
+m=$(ms_of first) a=$(depth_of first)
+[[ $(answer_of first) == again ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
+  && echo "PASS phase A: the first apply to the stopped host waits once: ${m} ms" \
   || { echo "FAIL first: $(line_of first)"; fail=1; }
 m=$(ms_of held) d=$(depth_of held)
-[[ $(answer_of held) == again ]] && num $m && num $d && (( m < 50 && d == 1 )) \
+[[ $(answer_of held) == again ]] && num $m && num $d && num $a && (( m < 50 && d == a )) \
   && echo "PASS the next apply is held: ${m} ms, nothing sent" || { echo "FAIL held: $(line_of held)"; fail=1; }
 m=$(ms_of probe) d=$(depth_of probe)
-[[ $(answer_of probe) == again ]] && num $m && num $d && (( m < 50 && d == 2 )) \
+[[ $(answer_of probe) == again ]] && num $m && num $d && num $a && (( m < 50 && d == a + 1 )) \
   && echo "PASS the recheck probe is queued without waiting: ${m} ms" || { echo "FAIL probe: $(line_of probe)"; fail=1; }
 d=$(depth_of late)
-says "agent-silence $HP drainedA true\$" 1 && [[ $(answer_of late) == answered ]] && num $d && (( d == 0 )) \
-  && echo "PASS the continued host drains its queue and answers the key read" || { echo "FAIL late: $(line_of late)"; fail=1; }
+[[ $(answer_of late) == answered ]] && num $d && (( d == 0 )) \
+  && echo "PASS the continued host answers the key read, its queue drained" || { echo "FAIL late: $(line_of late)"; fail=1; }
 says "engine: agent $HP unanswered: holding requests (no-ack)" 2 && says "engine: agent $HP answers again after" 1 \
   && echo "PASS engine says unanswered (A and B) and answers again (A)" || { echo "FAIL phase A/B silence lines"; fail=1; }
-m=$(ms_of first2) d=$(depth_of first2)
-[[ $(answer_of first2) == again ]] && num $m && num $d && (( m >= 4000 && m <= 8000 && d == 1 )) \
+m=$(ms_of first2) a=$(depth_of first2)
+[[ $(answer_of first2) == again ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
   && echo "PASS phase B: the stopped host is waited on once: ${m} ms" || { echo "FAIL first2: $(line_of first2)"; fail=1; }
 m=$(ms_of restore) d=$(depth_of restore)
-[[ $(answer_of restore) == again ]] && num $m && num $d && (( m < 50 && d == 2 )) \
+[[ $(answer_of restore) == again ]] && num $m && num $d && num $a && (( m < 50 && d == a + 1 )) \
   && echo "PASS the restore is queued without waiting: ${m} ms" || { echo "FAIL restore: $(line_of restore)"; fail=1; }
+r=$d
 m=$(ms_of shutdown) d=$(depth_of shutdown)
-num $m && num $d && (( m < 50 && d == 2 )) && says "engine: agent kept $HP: unanswered; its queued restores run when it answers" 1 \
+num $m && num $d && num $r && (( m < 50 && d == r )) \
+  && says "engine: agent kept $HP: unanswered; its queued restores run when it answers" 1 \
   && echo "PASS quit while hung keeps the agent: ${m} ms" || { echo "FAIL shutdown: $(line_of shutdown)"; fail=1; }
 says "agent-silence $HP row: .*lastStatus=2" 1 \
   && echo "PASS the queued restore ran when the host continued (lastStatus=2)" \
   || { echo "FAIL row: $(grep "^agent-silence $HP row:" $out/silence.out)"; fail=1; }
-m=$(ms_of adopt1) d=$(depth_of adopt1)
-[[ $(answer_of adopt1) == again ]] && num $m && num $d && (( m >= 4000 && m <= 8000 && d == 1 )) \
+m=$(ms_of adopt1) a=$(depth_of adopt1)
+[[ $(answer_of adopt1) == again ]] && num $m && num $a && (( m >= 4000 && m <= 8000 && a <= 1 )) \
   && says "engine2: agent $HP unanswered: holding requests (handshake-rcv=" 1 \
   && says "engine2: agent install pending $HP: adopt-pending" 1 \
   && echo "PASS phase C: adopting the hung host's agent waits once: ${m} ms" || { echo "FAIL adopt1: $(line_of adopt1)"; fail=1; }
 m=$(ms_of adopt2) d=$(depth_of adopt2)
-[[ $(answer_of adopt2) == again ]] && num $m && num $d && (( m < 50 && d == 1 )) \
+[[ $(answer_of adopt2) == again ]] && num $m && num $d && num $a && (( m < 50 && d == a )) \
   && echo "PASS the next adopt attempt returns at once: ${m} ms, nothing sent" || { echo "FAIL adopt2: $(line_of adopt2)"; fail=1; }
-says "agent-silence $HP drainedC true\$" 1 && [[ $(answer_of adopted) == answered ]] \
+[[ $(answer_of adopted) == answered ]] \
   && says "engine2: agent adopted $HP " 1 && says "engine2: applying $HP $WID\$" 1 \
   && says "engine: agent installed $HP " 1 && says "engine2: agent installed $HP " 0 \
   && says "engine2: agent $HP answers again after" 1 \
