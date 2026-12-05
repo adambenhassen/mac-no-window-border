@@ -41,7 +41,15 @@ check() {
     target=$!
     sleep 0.5
     $probe run-repeat $target 0 $1 $2 > build/timerwake.$1.out
-    local ran=$(grep -c 'result=ok' build/timerwake.$1.out)
+    local ran=$(grep -c 'result=ok' build/timerwake.$1.out) tried=$2
+    # Busy moments defer entries, more of them under load (258/400 ran at load 9.6, 2026-12-05). The
+    # stress is the entries that ran: add batches until three quarters of the count have, up to four
+    # times the count attempted.
+    while (( ran < $2 * 3 / 4 && tried < $2 * 4 )) && kill -0 $target 2>/dev/null; do
+        $probe run-repeat $target 0 $1 100 >> build/timerwake.$1.out
+        tried=$((tried + 100))
+        ran=$(grep -c 'result=ok' build/timerwake.$1.out)
+    done
     local bad=$(grep -Ec 'result=(failed|faulted|timed-out)' build/timerwake.$1.out)
     sleep 0.3
     local before=$(fired)
@@ -56,9 +64,9 @@ check() {
         note "FAIL timerwake $1: $bad entries failed (see build/timerwake.$1.out)"
     elif (( ran < $2 * 3 / 4 )); then
         # Busy moments may defer an entry, but a handful of successes is not a stress test.
-        note "FAIL timerwake $1: only $ran/$2 entries ran (see build/timerwake.$1.out)"
+        note "FAIL timerwake $1: only $ran/$tried entries ran (see build/timerwake.$1.out)"
     elif (( after > before )); then
-        note "PASS timerwake $1: the timer still fires after $ran entries ($before -> $after)"
+        note "PASS timerwake $1: the timer still fires after $ran/$tried entries ($before -> $after)"
     else
         note "FAIL timerwake $1: the timer stopped at $before after $ran entries"
     fi
