@@ -167,8 +167,12 @@ public final class BlobClient: @unchecked Sendable {
         var ns = bs
         if Self.lookUp(bs, serviceName, &rz) != 0 {
             ns = targetBs
-            guard targetBs != 0, Self.lookUp(targetBs, serviceName, &rz) == 0 else {
-                lastOpStage = "rz-not-found"; return false
+            let kr = targetBs == 0 ? -1 : Self.lookUp(targetBs, serviceName, &rz)
+            guard kr == 0 else {
+                // BOOTSTRAP_UNKNOWN_SERVICE (1102, measured 2026-12-05): the name is not registered —
+                // the agent is gone. Any other failure says nothing about the agent.
+                lastOpStage = kr == 1102 ? "rz-not-found" : "rz-lookup-kr=\(kr)"
+                return false
             }
         }
         if !registeredIn.contains(ns) {
@@ -359,12 +363,13 @@ public final class BlobClient: @unchecked Sendable {
         if hello() { adopted = true; lastInstallFailure = nil; lastAdoptReason = "adopted"; return .adopted(rec.base) }
         let stage = lastOpStage ?? ""
         forgetAgent()
-        // A completed SEND with no good handshake, a SEND that timed out on a full queue, or our own
-        // reply service failing to register means alive-but-busy (a local failure is no evidence the
-        // agent is gone); a look-up or other send failure ("rz-not-found", "hello-send=…") means the
-        // registration or port is gone.
+        // A completed SEND with no good handshake, a SEND that timed out on a full queue, our own
+        // reply service failing to register, or a look-up that failed for a reason other than an
+        // unregistered name means alive-but-busy (none is evidence the agent is gone); an unregistered
+        // name ("rz-not-found") or another send failure ("hello-send=…") means the registration or port
+        // is gone.
         if stage.hasPrefix("handshake-") || stage == "hello-send=\(MACH_SEND_TIMED_OUT)"
-            || stage.hasPrefix("register-kr=") {
+            || stage.hasPrefix("register-kr=") || stage.hasPrefix("rz-lookup-kr=") {
             lastAdoptReason = "busy:\(stage)"; return .busy
         }
         lastAdoptReason = "absent:\(stage)"
