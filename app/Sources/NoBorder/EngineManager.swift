@@ -58,7 +58,8 @@ final class EngineManager: ObservableObject {
     // changes are messages to a CFMachPort source in the target's own run loop — no thread
     // entry per change; the dispatched entry (the Phase-0 hardened shape, poison.sh green)
     // runs only for agent install/removal. The key reads are messages to the agent too. Quit
-    // removes every installed agent, and restores every window it changed first.
+    // restores every window it changed, then removes the agents (a hung app's stays: its restores
+    // are queued and it runs them when it recovers).
 
     /// Said once per scan session, in the app's log, before the loop asks for anything: the mode,
     /// and the recovery path for windows an older, injecting build left changed (verdict 4,
@@ -77,7 +78,7 @@ final class EngineManager: ObservableObject {
         // the same file.
         Diagnostics.route(to: fileLog)
         // A Dock quit, a Cmd-Q, a "Quit" from anywhere: the loop stops before the process goes,
-        // and that stop puts every window the agent changed back and removes the agents.
+        // and that stop puts every window the agent changed back and removes the agents (bar a hung app's).
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -117,7 +118,7 @@ final class EngineManager: ObservableObject {
         write("debug logging \(on ? "on" : "off")")
     }
 
-    /// Quit: stop the loop (which restores the changed windows and removes the agents), then leave.
+    /// Quit: stop the loop (which restores the changed windows and removes the agents, bar a hung app's), then leave.
     func quit() {
         stop()
         NSApplication.shared.terminate(nil)
@@ -163,7 +164,7 @@ final class EngineManager: ObservableObject {
     }
 
     /// Stopping is synchronous on purpose: the loop's `stop` is what puts every changed window back
-    /// and releases the engine's holds (it removes the agents), and the app must not be gone before
+    /// and releases the engine's holds (it removes the agents, bar a hung app's), and the app must not be gone before
     /// that has been asked for.
     private func stop() {
         guard let loop = loop else { return }

@@ -102,4 +102,12 @@ final class SilenceTests: XCTestCase {
         XCTAssertFalse(BlobClient.provesGone(stage: "rz-lookup-kr=1102/268435459"), "one namespace unsure")
         XCTAssertFalse(BlobClient.provesGone(stage: "own-bootstrap"))
     }
+
+    /// A recorded start proves the pid reused only when it was recorded (non-zero) and differs from
+    /// the live one; an install that could not read the start recorded 0 — the rendezvous decides.
+    func testOnlyARecordedDifferentStartProvesPidReuse() {
+        XCTAssertTrue(BlobClient.startProvesReuse(recorded: 100, live: 200))
+        XCTAssertFalse(BlobClient.startProvesReuse(recorded: 100, live: 100))
+        XCTAssertFalse(BlobClient.startProvesReuse(recorded: 0, live: 200), "not recorded: unknown")
+    }
 }

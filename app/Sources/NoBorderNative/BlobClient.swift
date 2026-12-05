@@ -40,6 +40,13 @@ public final class BlobClient: @unchecked Sendable {
         stage == "rz-not-found" || stage == "hello-send=\(MACH_SEND_INVALID_DEST)"
     }
 
+    /// Whether a recorded process start proves the pid reused: recorded (non-zero — an install that
+    /// could not read it writes 0) and different from the live one. Unknown otherwise: the
+    /// rendezvous decides (a stale name answers rz-not-found).
+    static func startProvesReuse(recorded: UInt64, live: UInt64) -> Bool {
+        recorded != 0 && recorded != live
+    }
+
     /// The token of the session the agent last registered: read through the task port, no stop.
     private var agentToken: UInt64? {
         agentBase.flatMap { task.readWord(at: $0 &+ UInt64(AgentBlob.pageSize + AgentBlob.tokenSlot)) }
@@ -335,7 +342,7 @@ public final class BlobClient: @unchecked Sendable {
         // An unreadable start is no evidence the process changed (AgentEngine.holderFor reads it the
         // same way): busy. Only a different start proves the pid reused.
         guard let live = Self.procStart(pid) else { lastAdoptReason = "busy:start-unreadable"; return .busy }
-        guard rec.start == live else {
+        guard !Self.startProvesReuse(recorded: rec.start, live: live) else {
             lastAdoptReason = "start-mismatch rec=\(rec.start) live=\(live)"
             AgentRegistry.remove(pid: pid); return .absent
         }
@@ -549,6 +556,7 @@ public final class BlobClient: @unchecked Sendable {
             let lateAck = kr == KERN_SUCCESS
                 && buf.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: 20, as: Int32.self) }) == 3010
             if kr == KERN_SUCCESS && !lateAck { break }
+            if lateAck { buf.withUnsafeMutableBytes { mach_msg_destroy($0.bindMemory(to: mach_msg_header_t.self).baseAddress!) } }
             if kr != KERN_SUCCESS && kr != MACH_RCV_TIMED_OUT { break }
             kr = MACH_RCV_TIMED_OUT
         }
@@ -669,7 +677,8 @@ public final class BlobClient: @unchecked Sendable {
             guard sessionLive || hello() else {
                 // A restore whose HELLO just went unanswered is queued like any restore to a silent
                 // app (the HELLO is ahead of it in the queue): Quit and Off must not leave it changed.
-                if id == 3002, silence.since != nil, !silence.queuedRestores.contains(wid) {
+                if id == 3002, silence.since != nil, !silence.queuedRestores.contains(wid),
+                   reclaimSessionWithoutWaiting() {
                     pointAtAgent()
                     if sendOp(id: id, mode: mode, wid: wid, buttons: buttons, timeout: 0).kr == KERN_SUCCESS {
                         silence.queued(wid)

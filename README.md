@@ -152,7 +152,8 @@ that app's own main thread — through a small agent it installs there once.
 - If an app repaints its border on a focus change, NoBorder re-applies on that same focus event; a
   brief flash before the re-apply lands is possible (the agent cannot draw in the app's own frame).
 - Quitting, turning NoBorder off, and the app being terminated all put the changed windows back and
-  remove the agents. A `kill -9` of NoBorder leaves them changed, and a later NoBorder does not know
+  remove the agents — a hung app's restores are queued (a full queue can drop one) and its agent
+  stays to run them. A `kill -9` of NoBorder leaves them changed, and a later NoBorder does not know
   about them: reopen those windows once.
 - A hung app costs NoBorder one wait (up to 5 s). After that NoBorder sends it nothing that waits until it answers again, and checks back after 10 s, doubling to 5 min.
 - Only AppKit windows change, including Chromium and Electron apps. Others keep their border.
