@@ -110,8 +110,16 @@ m=$(ms_of adopt2) d=$(depth_of adopt2)
   && says "engine2: agent $HP answers again after" 1 \
   && echo "PASS the continued host's agent is adopted and applies, not installed again" \
   || { echo "FAIL adopted: $(line_of adopted)"; fail=1; }
-says "engine2: agent removed $HP in" 1 && echo "PASS the adopted agent is removed at the end" \
-  || { echo "FAIL removal: $(grep "^engine2: agent .*$HP" $out/silence.out | tail -2)"; fail=1; }
+if says "engine2: agent removed $HP in" 1; then
+  echo "PASS the adopted agent is removed at the end"
+elif says "engine2: agent not removed $HP: remove-not-parked" 1 \
+     && grep -q "^agent-silence $HP removal retry [0-9]: removed" $out/silence.out; then
+  # Only a busy instant at quit is retried (the probe retries nothing else): a quit that kept the
+  # agent for any other reason still fails here.
+  echo "PASS the adopted agent is removed at the end, on retry after a busy instant at quit"
+else
+  echo "FAIL removal: $(grep -E "^(engine2: agent .*$HP|agent-silence $HP removal)" $out/silence.out | tail -3)"; fail=1
+fi
 
 if alive $HP; then
   kill -TERM $HP

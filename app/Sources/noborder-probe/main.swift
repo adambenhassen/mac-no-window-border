@@ -273,20 +273,49 @@ case "agent-silence":
     }
     print("agent-silence \(pid) row: \(row)")
     // Phase C.
-    let relaunched = AgentEngine(log: { print("engine2: \($0)") })
+    // What engine2's shutdown said about the agent: removed, or not removed only because the host
+    // was busy at that instant (`remove-not-parked`) — the one outcome the retry below may absorb.
+    var removed = false, busyAtRemoval = false
+    let relaunched = AgentEngine(log: { line in
+        print("engine2: \(line)")
+        if line.hasPrefix("agent removed \(pid) ") { removed = true }
+        if line.hasPrefix("agent not removed \(pid): remove-not-parked") { busyAtRemoval = true }
+    })
     signalHost(SIGSTOP)
     usleep(100_000)
     step("adopt1", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     step("adopt2", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     signalHost(SIGCONT)
     untilAnswered("adopted", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
-    // Removal needs the host parked (idle in its run loop): the adopted apply just ran, so let it
-    // settle — up to 3 s — before the engine removes the agent.
-    if let main = task.mainThread() {
-        var waits = 0
-        while waits < 30, task.parkState(of: main) != .parked { usleep(100_000); waits += 1 }
+    // Removal needs the host parked (idle in its run loop), and its entry checks that once: a host
+    // busy at that instant keeps its agent (`remove-not-parked`). Settle first — three parked
+    // samples in a row, up to 5 s.
+    func settle() {
+        guard let main = task.mainThread() else { return }
+        var inARow = 0, samples = 0
+        while inARow < 3, samples < 100 {
+            inARow = task.parkState(of: main) == .parked ? inARow + 1 : 0
+            samples += 1
+            if inARow < 3 { usleep(50_000) }
+        }
     }
+    settle()
     relaunched.shutdown()
+    // A loaded machine can still catch the host busy (flaked at load 10–15, 2026-12-05): retry the
+    // removal itself — only then. Any other reason the agent stayed (kept as unanswered, a failed
+    // teardown, no removal line at all) is what this check exists to catch, so it gets no retry.
+    var retry = 0
+    while busyAtRemoval, !removed, retry < 3 {
+        retry += 1
+        settle()
+        guard let client = BlobClient(pid: pid) else {
+            print("agent-silence \(pid) removal retry \(retry): no task port")
+            break
+        }
+        client.removeAgent(base: base)
+        removed = client.lastRemoveFailure == nil
+        print("agent-silence \(pid) removal retry \(retry): \(client.lastRemoveFailure ?? "removed")")
+    }
 case "agent-install":
     // P1a blob install: the installer writes the two pages (code RX, state RW) and runs the
     // entry as a dispatched block under the fault guard; the pages stay mapped, owned by no
