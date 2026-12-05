@@ -343,6 +343,29 @@ final class WindowTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.appliedCount, 0, "undoing an apply cannot create a record")
     }
 
+    /// A re-assert of a window we already changed that the engine did not run (a busy or hung app
+    /// answered nothing) leaves the window showing our earlier change: the record stays, so Quit
+    /// still puts it back. Forgetting it left the window changed after Quit (hung-app backoff,
+    /// 2026-12-05: every re-apply to a silent app comes back).
+    func testAReassertTheEngineDidNotRunKeepsTheRecord() {
+        let tracker = WindowTracker()
+        settle(tracker, [window()], from: 0)
+        XCTAssertEqual(tracker.update(windows: [window()], at: 5.0, reassert: true).apply, [pid: [1]])
+        tracker.undoApply([1])
+        XCTAssertEqual(tracker.appliedCount, 1, "it still shows our earlier change")
+        XCTAssertEqual(tracker.restoreAll(at: 6.0), [pid: [1]], "Quit puts it back")
+    }
+
+    /// The same for a user focus kick's re-apply.
+    func testAKickReapplyTheEngineDidNotRunKeepsTheRecord() {
+        let tracker = WindowTracker()
+        settle(tracker, [window()], from: 0)
+        XCTAssertEqual(tracker.update(windows: [window()], at: 5.0, transitionsAreUser: true).apply, [pid: [1]])
+        tracker.undoApply([1])
+        XCTAssertEqual(tracker.appliedCount, 1)
+        assertNothing(tracker.update(windows: [window()], at: 6.0), "still ours: no fresh settle and apply")
+    }
+
     // MARK: - shutdown and the record cap
 
     func testRestoreAllReturnsEveryAppliedWindow() {

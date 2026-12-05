@@ -88,6 +88,16 @@ public final class WindowTracker {
     /// wid -> (the state it has to keep for the settle to end, the moment it started keeping it).
     private var pending: [UInt32: (state: Bool, since: TimeInterval)] = [:]
 
+    /// Windows the last `update` applied for the first time. A first apply the engine did not run
+    /// changed nothing; a re-apply (kick, re-assert, option) of a window already ours did not undo
+    /// the earlier change.
+    private var freshApplies: Set<UInt32> = []
+
+    /// The record each applied window had before the last `update` re-applied it. A re-apply the
+    /// engine did not run puts it back: the option is already recorded as applied otherwise, and a
+    /// deferred option change would never be asked again.
+    private var reappliedFrom: [UInt32: AppliedRecord] = [:]
+
     public init(applySettle: TimeInterval = 0.5, restoreSettle: TimeInterval = 0.5, maxRecords: Int = 4096,
                 undoLimit: Int = 3) {
         self.applySettle = applySettle
@@ -111,12 +121,18 @@ public final class WindowTracker {
     /// The number of windows we have changed and not put back.
     public var appliedCount: Int { applied.count }
 
-    /// The engine did not apply these windows, so we have not changed them: forget the records. The
-    /// next scan sees a maximized window we do not own, settles for the apply settle, and asks again
-    /// — which is the whole of "deferred, never dropped", and the settle is the backoff.
+    /// The engine did not apply these windows. A window the last scan applied for the first time is
+    /// not changed: forget its record. The next scan sees a maximized window we do not own, settles
+    /// for the apply settle, and asks again — which is the whole of "deferred, never dropped", and the
+    /// settle is the backoff. A window we had already changed (a kick or re-assert re-applied it)
+    /// still shows that change: its record stays, so later scans, Quit and Off still put it back.
     public func undoApply(_ windows: [UInt32]) {
         for wid in windows {
-            applied.removeValue(forKey: wid)
+            if freshApplies.contains(wid) {
+                applied.removeValue(forKey: wid)
+            } else if let before = reappliedFrom[wid] {
+                applied[wid] = before
+            }
             pending.removeValue(forKey: wid)
         }
     }
@@ -164,9 +180,12 @@ public final class WindowTracker {
                        -> TrackerDecision {
         var decision = TrackerDecision()
         var seen: Set<UInt32> = []
+        freshApplies.removeAll()
+        reappliedFrom.removeAll()
         for window in windows {
             seen.insert(window.wid)
             if window.maximized, var record = applied[window.wid] {
+                reappliedFrom[window.wid] = record
                 // A user focus kick re-asserts the window unconditionally. The user just switched
                 // apps; the app repaints its decorations around that, and the repaint can land
                 // after the notification's answer (measured live 2026-10-21: switch away from
@@ -267,6 +286,7 @@ public final class WindowTracker {
             pending.removeValue(forKey: window.wid)
             if window.maximized {
                 applied[window.wid] = AppliedRecord(pid: window.pid, buttonsHidden: buttonsHidden)
+                freshApplies.insert(window.wid)
                 decision.apply[window.pid, default: []].append(window.wid)
             } else {
                 let owner = applied.removeValue(forKey: window.wid)!.pid
