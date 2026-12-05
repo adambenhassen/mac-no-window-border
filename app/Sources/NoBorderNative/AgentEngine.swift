@@ -135,6 +135,9 @@ public final class AgentEngine: ChangeEngine {
             let status = holder.client.keyRead(wid: wid)
             let kind = status.map { String(describing: $0) } ?? "nil(\(holder.client.lastOpStage ?? "?"))"
             Diagnostics.debug("op key \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
+            // No answer is a 5 s wait: an agent that missed one will miss the rest, and the scan
+            // loop is serial — stop here rather than hold every other app for 5 s per window.
+            guard status != nil else { break }
             if let state = Self.keyState(status) { states[wid] = state }
         }
         return states
