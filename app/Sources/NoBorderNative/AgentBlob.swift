@@ -256,8 +256,9 @@ public enum AgentBlob {
     // mutation bookkeeping; the per-window op table. Rows are 128 bytes: the desired state,
     // the done state, and the originals captured at the row's FIRST execution (never
     // overwritten — codex P1b verdict), with object identity. Restore without capture mutates
-    // nothing; a row owning originals is evicted only once its window is gone (a full table
-    // otherwise refuses new work).
+    // nothing. A full table reuses an apply row only when its window is gone, and a completed
+    // restore row while its window still exists (it is already back to normal); otherwise it
+    // refuses new work.
     public static let selWindowSlot = 472     // windowWithWindowNumber:
     public static let selShadowSlot = 480     // setHasShadow:
     public static let selHasShadowSlot = 488  // hasShadow
@@ -1334,6 +1335,12 @@ private extension AgentBlob.Assembler {
         emit([Arc64.ldr(dst: 0, base: 31, offset: 96),
               Arc64.cmpImm(src: 0, imm: 2)])
         branch(.cond(0), "ackNoOriginal")   // restore with no row: nothing to restore
+        // A nested request (depth > 0: an outer op is mid-mutation on this thread) must not evict:
+        // the row it would reuse can be the outer op's own, whose originals initRow would zero
+        // mid-restore. It answers deferred; the client asks again on a later scan.
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.depthSlot)])
+        branch(.cbz(src: 16, nonzero: true), "ackDeferred")
         // Apply with no free row: rather than refuse (ackTableFull), reuse a row that serves nothing.
         // Every row is occupied here. A pending row (flags bit 3) has work outstanding and is never
         // evicted. A completed restore (op==2) is reusable: its window is already back to normal. An

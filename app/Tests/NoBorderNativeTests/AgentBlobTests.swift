@@ -545,6 +545,15 @@ final class AgentBlobTests: XCTestCase {
         XCTAssertEqual(Array(cb[idle..<(idle + 2)]),
                        [Arc64.ldr(dst: 2, base: 31, offset: 152),
                         Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowFlags)])
+        XCTAssertEqual(Array(cb[(ask + 8)..<(ask + 14)]),
+                       [Arc64.movz(dst: 3, value: 8),
+                        Arc64.udiv(dst: 1, lhs: 0, rhs: 3),
+                        Arc64.movz(dst: 3, value: 2),
+                        Arc64.udiv(dst: 4, lhs: 1, rhs: 3),
+                        Arc64.mul(dst: 4, lhs: 4, rhs: 3),
+                        Arc64.subReg(dst: 1, lhs: 1, rhs: 4)], "flags bit 3: (flags / 8) mod 2")
+        XCTAssertEqual(Array(cb[(ask - 2)..<ask]), [Arc64.blr(16), Arc64.ldr(dst: 17, base: 31, offset: 64)])
+        XCTAssertEqual(cb[ask - 3], cb[ask + 3], "the same objc_msgSend load before both calls")
         XCTAssertEqual(cb[ask + 14], Arc64.cmpImm(src: 1, imm: 0))
         XCTAssertTrue(isCond(cb[ask + 15], 1), "b.ne")
         XCTAssertEqual(target(of: cb, at: ask + 15), next, "a pending row is kept")
@@ -554,6 +563,23 @@ final class AgentBlobTests: XCTestCase {
                        [Arc64.ldr(dst: 2, base: 31, offset: 152),
                         Arc64.addImmBytes(dst: 2, src: 2, imm: AgentBlob.opEntryBytes)],
                        "evictNext: on to the next row")
+    }
+
+    /// A nested apply (depth > 0) that finds no free row answers deferred and never evicts: the row
+    /// it would reuse can be the outer op's own, whose originals initRow would zero mid-restore.
+    func testANestedApplyDefersInsteadOfEvicting() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let cbStart = built.cbOff / 4
+        let cb = Array(built.code[cbStart..<(cbStart + built.cbWordCount)])
+        let guardAt = try XCTUnwrap((0..<(cb.count - 3)).first {
+            cb[$0] == Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.depthSlot)
+                && cb[$0 + 2] == Arc64.ldr(dst: 17, base: 31, offset: 64)
+                && cb[$0 + 3] == Arc64.movz(dst: 15, value: UInt16(AgentBlob.opTableCount))
+        })
+        XCTAssertEqual(cb[guardAt - 1], Arc64.ldr(dst: 17, base: 31, offset: 64))
+        XCTAssertEqual(cb[guardAt + 1] & 0xFF00_001F, 0xB500_0010, "cbnz x16: nested")
+        XCTAssertEqual(cb[target(of: cb, at: guardAt + 1)],
+                       Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusDeferred)), "answers deferred")
     }
 
     /// initRow, the one entry for a fresh or reused row, clears every field a previous window left:
