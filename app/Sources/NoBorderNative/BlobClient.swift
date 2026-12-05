@@ -148,9 +148,15 @@ public final class BlobClient: @unchecked Sendable {
         mach_port_deallocate(mach_task_self_, bs)
         guard task_get_special_port(task.port, 4, &targetBs) == KERN_SUCCESS else { return nil }
         var toolRcv: mach_port_name_t = 0
-        guard mach_port_allocate(mach_task_self_, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), &toolRcv) == KERN_SUCCESS,
-              mach_port_insert_right(mach_task_self_, toolRcv, toolRcv, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS
-        else { return nil }
+        guard mach_port_allocate(mach_task_self_, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), &toolRcv) == KERN_SUCCESS else {
+            if targetBs != 0 { mach_port_deallocate(mach_task_self_, targetBs) }   // no deinit before every property is set
+            return nil
+        }
+        guard mach_port_insert_right(mach_task_self_, toolRcv, toolRcv, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS else {
+            mach_port_mod_refs(mach_task_self_, toolRcv, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), -1)
+            if targetBs != 0 { mach_port_deallocate(mach_task_self_, targetBs) }
+            return nil
+        }
         self.toolRcv = toolRcv
         // HELLO v2: the agent reads the service name from the HELLO, not from a pid convention,
         // so the name is unique per client (the ns suffix) — a client made after a shutdown
@@ -162,7 +168,9 @@ public final class BlobClient: @unchecked Sendable {
         // namespace, so the service goes in the namespace the agent's rz name lives in —
         // the target's private bootstrap for installed agents (the tool's pattern; the
         // agent answered no handshake when the name sat in ours, measured 2026-10-21).
-        startSender()
+        // A failed thread start leaves every property set, so Swift runs deinit: it frees toolRcv and
+        // targetBs and signals a link no thread waits on.
+        guard startSender() else { return nil }
     }
 
     deinit {
@@ -177,6 +185,7 @@ public final class BlobClient: @unchecked Sendable {
         if targetBs != 0 { mach_port_deallocate(mach_task_self_, targetBs) }
         if rzSend != 0 { mach_port_deallocate(mach_task_self_, rzSend) }
         if plantedCtrlSend != 0 { mach_port_deallocate(mach_task_self_, plantedCtrlSend) }
+        if let p = pending, p.ctrlSend != 0 { mach_port_deallocate(mach_task_self_, p.ctrlSend) }   // a pending planted install's right
     }
 
     /// Resolve the agent's rendezvous name: installed agents register it in the target's
@@ -235,7 +244,7 @@ public final class BlobClient: @unchecked Sendable {
     nonisolated(unsafe) private static let register: RegFn =
         unsafeBitCast(dlsym(dlopen(nil, RTLD_LAZY), "bootstrap_register")!, to: RegFn.self)
 
-    private func startSender() {
+    private func startSender() -> Bool {
         let sender: @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? = { raw in
             typealias SwapFn = @convention(c) (mach_port_name_t, mach_port_name_t, UnsafeMutablePointer<mach_port_name_t>) -> Int32
             // The references the round trip's two mach_thread_self() calls take, released when
@@ -306,20 +315,27 @@ public final class BlobClient: @unchecked Sendable {
         }
         link.client = Unmanaged.passUnretained(self).toOpaque()
         var tid: pthread_t? = nil
-        pthread_create(&tid, nil, sender, Unmanaged.passRetained(link).toOpaque())   // the link, retained
-        if let tid { pthread_detach(tid) }   // its stack goes when it exits
+        let retained = Unmanaged.passRetained(link)   // the thread's own retain
+        guard pthread_create(&tid, nil, sender, retained.toOpaque()) == 0, let tid else {
+            retained.release()
+            return false
+        }
+        pthread_detach(tid)   // its stack goes when it exits
         // The loopback warm-up in HELLO shape (the tool's measured sequence, kept verbatim):
         // a local self-allocated port, not the agent.
         var ldst: mach_port_name_t = 0
-        guard mach_port_allocate(mach_task_self_, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), &ldst) == KERN_SUCCESS,
-              mach_port_insert_right(mach_task_self_, ldst, ldst, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS
-        else { return }
+        guard mach_port_allocate(mach_task_self_, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), &ldst) == KERN_SUCCESS else { return true }
+        guard mach_port_insert_right(mach_task_self_, ldst, ldst, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS else {
+            mach_port_mod_refs(mach_task_self_, ldst, mach_port_right_t(MACH_PORT_RIGHT_RECEIVE), -1)
+            return true
+        }
         sendBytes = [UInt8](repeating: 0, count: 96)
         isOp = false
         sendRemote = ldst
         link.go.signal(); link.done.wait()
         sendRemote = agentRemote
         mach_port_destroy(mach_task_self_, ldst)
+        return true
     }
 
     /// Install the agent once per process; answers the pages' base for removal (the
@@ -468,6 +484,7 @@ public final class BlobClient: @unchecked Sendable {
             if pendingPolls >= Self.maxPendingPolls {
                 lastInstallErr = p.err
                 lastInstallFailure = "pending-giveup"
+                if p.ctrlSend != 0 { mach_port_deallocate(mach_task_self_, p.ctrlSend) }   // the client owns it until adopted
                 pending = nil
                 return nil
             }
@@ -508,6 +525,7 @@ public final class BlobClient: @unchecked Sendable {
                 sendRemote = pr.ctrlSend
                 return pr.base
             }
+            if let c = planted.report?.ctrlSend, c != 0 { mach_port_deallocate(mach_task_self_, c) }   // not adopted: release
             lastInstallErr = planted.report?.err
             lastInstallFailure = planted.failure ?? "planted-entry-not-ready"
             return nil
@@ -552,6 +570,7 @@ public final class BlobClient: @unchecked Sendable {
             }
             // Couldn't plant either — still a sandboxed give-up: keep err 1100 so the engine marks
             // it permanent (no retry spam / page leak, the reason for the permanent-refusal rule).
+            if let c = planted.report?.ctrlSend, c != 0 { mach_port_deallocate(mach_task_self_, c) }   // not adopted: release
             lastInstallErr = 1100
             lastInstallFailure = planted.failure ?? "planted-entry-not-ready"
             return nil

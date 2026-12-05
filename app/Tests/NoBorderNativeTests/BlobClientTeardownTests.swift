@@ -16,9 +16,13 @@ final class BlobClientTeardownTests: XCTestCase {
         while (threadCount() > threads + 2 || portNameCount() > names + 2) && Date() < deadline {
             usleep(10_000)
         }
-        XCTAssertLessThanOrEqual(threadCount(), threads + 2, "each sender thread ends with its client")
-        XCTAssertLessThanOrEqual(portNameCount(), names + 2, "reply ports and thread names are freed")
-        XCTAssertLessThanOrEqual(bootstrapSendRefs(), refs + 2, "bootstrap references are released")
+        // Each helper answers -1 on a failed query, which would pass every upper bound: read once, assert > 0.
+        let finalThreads = threadCount(), finalNames = portNameCount(), finalRefs = bootstrapSendRefs()
+        XCTAssertGreaterThan(finalThreads, 0); XCTAssertGreaterThan(finalNames, 0); XCTAssertGreaterThan(finalRefs, 0)
+        XCTAssertLessThanOrEqual(finalThreads, threads + 2, "each sender thread ends with its client")
+        XCTAssertLessThanOrEqual(finalNames, names + 2, "reply ports and thread names are freed")
+        XCTAssertLessThanOrEqual(finalRefs, refs + 2, "bootstrap references are released")
+        XCTAssertGreaterThanOrEqual(finalRefs, refs - 2, "bootstrap references are not over-released")
     }
 
     private func threadCount() -> Int {
