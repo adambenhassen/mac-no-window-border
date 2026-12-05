@@ -22,7 +22,17 @@ pkill -f 'tests/hostapp' 2>/dev/null; sleep 1   # never share the machine with a
 run_host() { $host "$@" > $out/host.$1.out 2>&1 & HP=$!; sleep 3; kill -0 $HP 2>/dev/null || { echo "FAIL host launch ($1)"; exit 1; }; }
 host_pid() { echo $1; }
 wid_of() { head -2 $out/host.$1.out | awk '{print $2}' | head -1; }
-install() { $probe agent-install $1 | tee ${2:-$out/install.out}; }   # $2: explicit sink (a second host's install must not clobber the first's base record)
+install() {  # install <pid> [sink]; $2: explicit sink (a second host's install must not clobber the first's base record)
+  # A host busy at that moment refuses with entry-not-parked, and nothing is left behind: try
+  # again, as the app does (measured 2026-12-05: a fresh defersig host refused once, 3 s in).
+  local sink=${2:-$out/install.out} try
+  for try in 1 2 3 4 5; do
+    $probe agent-install $1 > $sink 2>&1
+    grep -q "refused: entry-not-parked" $sink || break
+    sleep 1
+  done
+  cat $sink
+}
 base_of() { grep -o 'base=0x[0-9a-f]*' $out/install.out | sed 's/base=0x//'; }
 op() {  # op <pid> <verb> <wid> [buttons] [reps]
   $tool $1 op $2 $3 ${4-} ${5-1} | tee -a $out/ops.log | tail -1
