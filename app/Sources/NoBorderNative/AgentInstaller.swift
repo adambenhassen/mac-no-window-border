@@ -176,7 +176,10 @@ public final class AgentInstaller {
         // published, so the pages can go.
         dropPlant()
         vm_deallocate(task.port, address, vm_size_t(AgentBlob.regionBytes))
-        return (report, "entry-\(describe(result))")
+        // dropPlant released the controller send: the caller owns no right through this report.
+        var dropped = report
+        dropped.ctrlSend = 0
+        return (dropped, "entry-\(describe(result))")
     }
 
     /// Remove a resident agent (P1d): run the dispatched invalidation block (CFMachPort
