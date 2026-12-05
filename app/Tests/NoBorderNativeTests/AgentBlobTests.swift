@@ -553,4 +553,11 @@ final class AgentBlobTests: XCTestCase {
         // was skipped.
         XCTAssertFalse(code.isEmpty)
     }
+
+    /// The client's statuses are the agent's numbers.
+    func testClientStatusesMatchTheAgent() {
+        XCTAssertEqual(BlobClient.Status.isKey.rawValue, AgentBlob.statusIsKey)
+        XCTAssertEqual(BlobClient.Status.notKey.rawValue, AgentBlob.statusNotKey)
+        XCTAssertEqual(BlobClient.Status.noOriginal.rawValue, AgentBlob.statusNoOriginal)
+    }
 }

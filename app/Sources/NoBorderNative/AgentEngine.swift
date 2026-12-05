@@ -82,7 +82,7 @@ public final class AgentEngine: ChangeEngine {
                 if saidOp.insert("a \(pid) \(wid)").inserted { log("applying \(pid) \(wid)") }
             case .unsupported, .tableFull, .noOriginal, .restored:
                 break   // a final answer: asking again asks for the same thing
-            case .deferred, .notFound, .superseded, .none:
+            case .deferred, .notFound, .superseded, .isKey, .notKey, .none:
                 again.append(wid)
             }
         }
@@ -111,7 +111,7 @@ public final class AgentEngine: ChangeEngine {
             switch status {
             case .restored, .noOriginal, .applied, .unsupported, .tableFull:
                 break
-            case .deferred, .notFound, .superseded, .none:
+            case .deferred, .notFound, .superseded, .isKey, .notKey, .none:
                 again.append(wid)
             }
         }

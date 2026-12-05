@@ -14,6 +14,8 @@ import Foundation
 public final class BlobClient: @unchecked Sendable {
     public enum Status: UInt64 {
         case applied = 1, restored, notFound, deferred, superseded, unsupported, tableFull, noOriginal
+        /// The key read's answers (msgh_id 3003, agent version 2).
+        case isKey, notKey
     }
 
     public let pid: pid_t
@@ -423,9 +425,29 @@ public final class BlobClient: @unchecked Sendable {
     /// the HELLO/handshake, the op send (kr), or the ACK wait. nil = the last op answered.
     public private(set) var lastOpStage: String?
 
-    /// One op, answered by its gen-matched ACK. nil = no answer; `.deferred` is a real answer:
-    /// the row is pending in the agent and self-completes through the wake timer (P1c).
     public func op(apply: Bool, wid: UInt32, buttons: UInt64 = 0) -> Status? {
+        request(id: apply ? 3001 : 3002, mode: apply ? 1 : 2, wid: wid, buttons: buttons)
+    }
+
+    /// The window's `isKeyWindow`, asked of the agent: `.isKey`, `.notKey`, `.notFound`, or nil
+    /// for no answer. The agent answers in its run loop: no thread entry. Only for an agent that
+    /// `readsKeys` — an older one drops the request, and the ACK wait runs its full 5 s.
+    public func keyRead(wid: UInt32) -> Status? {
+        request(id: 3003, mode: 3, wid: wid, buttons: 0)
+    }
+
+    /// Whether the agent answers the key read: built at manifest version 2 or later. An agent
+    /// adopted from an older NoBorder build is version 1.
+    public var readsKeys: Bool {
+        guard let base = agentBase,
+              let version = task.readWord(at: base &+ UInt64(AgentBlob.pageSize + AgentBlob.versionSlot))
+        else { return false }
+        return version >= 2
+    }
+
+    /// One request, answered by its gen-matched ACK. nil = no answer; `.deferred` is a real
+    /// answer: the row is pending in the agent and self-completes through the wake timer (P1c).
+    private func request(id: UInt32, mode: UInt32, wid: UInt32, buttons: UInt64) -> Status? {
         // Planted (sandbox) agents have no HELLO session: send straight over the planted channel
         // with our receive port as the reply (the blob ACKs there), session 0. Bootstrap agents
         // register the session with HELLO first (hello() names its own failure stage).
@@ -442,8 +464,8 @@ public final class BlobClient: @unchecked Sendable {
         let gen = UInt64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         sendBytes = [UInt8](repeating: 0, count: 64)
         isOp = true
-        opId = apply ? 3001 : 3002
-        opMode = apply ? 1 : 2
+        opId = id
+        opMode = mode
         opGen = gen
         opWid = UInt64(wid)
         opButtons = buttons
