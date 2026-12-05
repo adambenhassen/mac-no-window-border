@@ -315,6 +315,9 @@ case "agent-silence":
         client.removeAgent(base: base)
         removed = client.lastRemoveFailure == nil
         print("agent-silence \(pid) removal retry \(retry): \(client.lastRemoveFailure ?? "removed")")
+        // Only another busy instant is retried: any other failure is the finding (and a teardown
+        // whose invalidation already ran must not run again).
+        guard removed || client.lastRemoveFailure == "remove-not-parked" else { break }
     }
 case "agent-install":
     // P1a blob install: the installer writes the two pages (code RX, state RW) and runs the
