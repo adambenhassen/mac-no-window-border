@@ -307,7 +307,7 @@ public final class BlobClient: @unchecked Sendable {
     /// `proc_pidinfo(PROC_PIDTBSDINFO)` is the API that actually fills `proc_bsdinfo` (a `sysctl`
     /// KERN_PROC reads a `kinfo_proc`, a different struct — that is why it must not be used here).
     /// `AgentEngine` binds its holders to the process with it too.
-    static func procStart(_ pid: Int32) -> UInt64? {
+    public static func procStart(_ pid: Int32) -> UInt64? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         let n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)

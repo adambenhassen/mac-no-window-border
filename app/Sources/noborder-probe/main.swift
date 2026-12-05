@@ -68,7 +68,7 @@ func receiveStatus(_ name: mach_port_name_t) -> (kr: Int32, status: [UInt32]) {
     let kr = status.withUnsafeMutableBytes { b in
         ga(task.port, name, mach_port_flavor_t(MACH_PORT_RECEIVE_STATUS), b.baseAddress!, &count)
     }
-    return (kr, status)
+    return (kr, kr == KERN_SUCCESS && count == 10 ? status : [])
 }
 
 // The rendezvous client is noborder-tool, not this binary. Byte-identical 0x13 sends
@@ -180,38 +180,33 @@ case "agent-engine":
     engine.shutdown()
 case "agent-silence":
     // Hung-app backoff (2026-12-05), live: the app's engine (AgentEngine) against a host this verb
-    // stops and continues itself (SIGSTOP/SIGCONT). Only this checkout's tests/hostapp: its resolved
-    // path and its start time are checked before every signal. Run it from tests/silence.sh, whose
-    // exit trap continues the host if this process dies while the host is stopped.
+    // stops and continues itself (SIGSTOP/SIGCONT). Only the tests/hostapp of the checkout this probe
+    // was built in (<checkout>/build/noborder-probe → <checkout>/tests/hostapp): its resolved path
+    // and its start time are checked before every signal. Run it from tests/silence.sh, which bounds
+    // this process's time and continues the host if it dies or hangs while the host is stopped.
     // Phase A: a hung app is waited on once, then held; the recheck probe goes out without waiting;
     // the late answer resumes it. Phase B: Quit while hung queues the restore and keeps the agent;
     // the app runs the restore when it continues. Phase C: NoBorder starts again while the app is
     // hung: adopting the kept agent waits once, then never, and adopts it — no second install — once
     // the app continues (the reply service registers once per namespace: a second bootstrap_register
-    // answers 1101). Each step prints its answer, its time, and the
-    // agent port's queue depth (the kernel's count: what was really sent).
+    // answers 1101). Each step prints its answer, its time, and the agent port's queue depth (the
+    // kernel's count: what was really sent). Engine lines: "engine: " (phases A–B), "engine2: " (C).
     guard args.count == 4, let wid = UInt32(args[3]) else { fail("agent-silence <pid> <wid>") }
-    let hostPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    guard let me = Bundle.main.executableURL?.resolvingSymlinksInPath() else { fail("agent-silence: no executable path") }
+    let hostPath = me.deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("tests/hostapp").resolvingSymlinksInPath().path
     func pathOf(_ p: pid_t) -> String? {
         var buf = [CChar](repeating: 0, count: 4096)
         guard proc_pidpath(p, &buf, UInt32(buf.count)) > 0 else { return nil }
         return URL(fileURLWithPath: String(cString: buf)).resolvingSymlinksInPath().path
     }
-    func startOf(_ p: pid_t) -> UInt64? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return UInt64(info.pbi_start_tvsec) &* 1_000_000 &+ UInt64(info.pbi_start_tvusec)
-    }
-    guard pathOf(pid) == hostPath, let hostStart = startOf(pid) else {
+    guard pathOf(pid) == hostPath, let hostStart = BlobClient.procStart(pid) else {
         fail("agent-silence \(pid): not \(hostPath) (this verb stops its target)")
     }
     func signalHost(_ sig: Int32) {
-        guard pathOf(pid) == hostPath, startOf(pid) == hostStart else { fail("agent-silence \(pid): the host changed") }
+        guard pathOf(pid) == hostPath, BlobClient.procStart(pid) == hostStart else { fail("agent-silence \(pid): the host changed") }
         guard kill(pid, sig) == 0 else { fail("agent-silence \(pid): kill(\(sig)) failed errno=\(errno)") }
     }
-    let engine = AgentEngine(log: { print("engine: \($0)") })
     func depth(_ base: UInt64) -> Int {
         guard let name = AgentInstaller(task: task).readSlot(base: base, AgentBlob.agentPortSlot) else { return -1 }
         let (kr, status) = receiveStatus(mach_port_name_t(truncatingIfNeeded: name))
@@ -223,6 +218,15 @@ case "agent-silence":
         let ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1_000_000
         print("agent-silence \(pid) \(label) \(ok ? "answered" : "again") ms=\(ms) depth=\(depth(base))")
     }
+    /// The continued host drains its agent port (its run loop runs again): up to 5 s.
+    func drained(_ base: UInt64) -> Bool {
+        for _ in 0..<100 {
+            if depth(base) == 0 { return true }
+            usleep(50_000)
+        }
+        return false
+    }
+    let engine = AgentEngine(log: { print("engine: \($0)") })
     // The install needs the host parked: a busy host refuses (entry-not-parked, retried after a 2 s
     // floor) and the window comes back; ask again until the agent applies it.
     var applied = false
@@ -245,7 +249,7 @@ case "agent-silence":
     usleep(10_500_000)   // past the first recheck (10 s after the unanswered wait), still stopped
     step("probe", base) { engine.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     signalHost(SIGCONT)
-    usleep(1_000_000)
+    print("agent-silence \(pid) drainedA \(drained(base))")
     step("late", base) { !engine.keyWindows(pid: pid, windows: [wid]).isEmpty }
     // Phase B.
     signalHost(SIGSTOP)
@@ -254,18 +258,21 @@ case "agent-silence":
     step("restore", base) { engine.restore(pid: pid, windows: [wid]).isEmpty }
     step("shutdown", base) { engine.shutdown(); return false }
     signalHost(SIGCONT)
-    usleep(1_000_000)
-    for row in AgentInstaller(task: task).dumpRows(base: base) where row.contains(" wid=\(wid) ") {
-        print("agent-silence \(pid) row: \(row)")
+    var row = ""
+    for _ in 0..<100 {   // up to 5 s for the queued apply and restore to run
+        row = AgentInstaller(task: task).dumpRows(base: base).first { $0.contains(" wid=\(wid) ") } ?? ""
+        if row.contains("lastStatus=2") { break }
+        usleep(50_000)
     }
+    print("agent-silence \(pid) row: \(row)")
     // Phase C.
-    let relaunched = AgentEngine(log: { print("engine: \($0)") })
+    let relaunched = AgentEngine(log: { print("engine2: \($0)") })
     signalHost(SIGSTOP)
     usleep(100_000)
     step("adopt1", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     step("adopt2", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     signalHost(SIGCONT)
-    usleep(1_000_000)
+    print("agent-silence \(pid) drainedC \(drained(base))")
     step("adopted", base) { relaunched.apply(pid: pid, windows: [wid], buttonsHidden: false).isEmpty }
     relaunched.shutdown()
 case "agent-install":

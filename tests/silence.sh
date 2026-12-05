@@ -8,7 +8,7 @@
 # (`agent kept`), and after SIGCONT the window's row shows the queued restore ran (lastStatus=2).
 # Phase C — NoBorder starts again while the host is hung: adopting the kept agent waits once
 # (the HELLO's handshake), the next attempt returns at once, and after SIGCONT the agent is adopted
-# (`agent adopted`) and applies — never a second `agent installed`.
+# (`agent adopted`) and applies — never a second `agent installed` — then is removed cleanly.
 set -u
 source "${0:A:h}/no-noborder.sh"
 cd "${0:A:h}/.."
@@ -17,72 +17,105 @@ fail=0
 host=./tests/hostapp
 probe=./build/noborder-probe
 [[ -x $host && -x $probe ]] || { echo "build first (make probe testtools)"; exit 1; }
-# The engine records its install in the agent registry: keep it out of the real controller's.
+# The engine records its install in the agent registry: keep it out of the real controller's. A
+# planted install (the NOBORDER_FORCE_PLANT test hook) writes no record, and phase C adopts by it.
 export NOBORDER_REGISTRY_PATH=$out/registry.json
+unset NOBORDER_FORCE_PLANT
 start=$(date +%s)
 
+HP="" PP=""
+alive() { local st=$(ps -o stat= -p $1 2>/dev/null); [[ -n $st && $st != Z* ]]; }
+cleanup() {   # never leave the host stopped; never signal a pid this script has already reaped
+  [[ -n $PP ]] && kill $PP 2>/dev/null
+  [[ -n $HP ]] && { kill -CONT $HP 2>/dev/null; kill $HP 2>/dev/null; }
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
 $host plain > $out/host.out 2>&1 & HP=$!
-trap 'kill -CONT $HP 2>/dev/null; kill $HP 2>/dev/null' EXIT   # never leave the host stopped
-sleep 3
-kill -0 $HP 2>/dev/null || { echo "FAIL host launch"; exit 1; }
-WID=$(head -2 $out/host.out | awk '{print $2}' | head -1)
+WID=""
+for i in {1..50}; do   # up to 5 s for the host's "max <wid>" line
+  WID=$(grep -m1 -E '^max [0-9]+$' $out/host.out | awk '{print $2}')
+  [[ -n $WID ]] && break
+  sleep 0.1
+done
+alive $HP && [[ -n $WID ]] || { echo "FAIL host launch: $(head -3 $out/host.out)"; exit 1; }
+sleep 1   # the new app reaches its idle run loop (the install needs it parked)
 
-$probe agent-silence $HP $WID > $out/silence.out 2>&1
-grep -E "^agent-silence|^engine: (agent $HP (unanswered|answers|kept)|applying|agent (installed|adopted|install pending) $HP)" $out/silence.out | sed 's/^/  /'
-line_of() { grep "^agent-silence $HP $1 " $out/silence.out | head -1; }
+# The probe stops the host: bound it, so a hung probe cannot hold the host stopped.
+$probe agent-silence $HP $WID > $out/silence.out 2>&1 & PP=$!
+for i in {1..120}; do alive $PP || break; sleep 1; done
+if alive $PP; then kill $PP; echo "FAIL probe still running after 120 s (killed)"; fail=1; fi
+wait $PP; prc=$?; PP=""
+grep -E "^agent-silence|^engine2?: (agent $HP (unanswered|answers|kept)|applying|agent (installed|adopted|install pending|removed|not removed) $HP)" $out/silence.out | sed 's/^/  /'
+[[ $prc == 0 ]] && echo "PASS probe exited 0" || { echo "FAIL probe exit $prc: $(tail -3 $out/silence.out)"; fail=1; }
+
+line_of() {   # the step's one record; nothing when it is missing or repeated
+  local lines=$(grep "^agent-silence $HP $1 " $out/silence.out)
+  [[ $(print -r -- "$lines" | grep -c .) == 1 ]] && print -r -- "$lines"
+}
 answer_of() { line_of $1 | awk '{print $4}'; }
-ms_of() { line_of $1 | grep -o 'ms=[0-9]*' | cut -d= -f2; }
-depth_of() { line_of $1 | grep -o 'depth=-*[0-9]*' | cut -d= -f2; }
+ms_of() { line_of $1 | grep -oE 'ms=[0-9]+' | cut -d= -f2; }
+depth_of() { line_of $1 | grep -oE 'depth=[0-9]+' | cut -d= -f2; }
+num() { [[ ${1-} == <-> ]]; }   # a non-negative decimal
+says() { [[ $(grep -c "^$1" $out/silence.out) == $2 ]]; }   # says <line prefix> <exact count>
 
-[[ $(answer_of baseline) == answered ]] && grep -q "^engine: applying $HP $WID" $out/silence.out \
-  && echo "PASS baseline: the agent applied the window" \
-  || { echo "FAIL baseline: $(tail -3 $out/silence.out)"; fail=1; }
-d0=$(depth_of baseline)
-f=$(ms_of first)
-[[ $(answer_of first) == again && $f -ge 4000 && $f -le 8000 && $(depth_of first) == $((d0 + 1)) ]] \
-  && echo "PASS the first apply to the stopped host waits once: ${f} ms, queued" \
+d=$(depth_of baseline)
+[[ $(answer_of baseline) == answered ]] && num $d && (( d == 0 )) && says "engine: applying $HP $WID\$" 1 \
+  && echo "PASS baseline: the agent applied the window, its port empty" \
+  || { echo "FAIL baseline: $(line_of baseline)"; fail=1; }
+m=$(ms_of first) d=$(depth_of first)
+[[ $(answer_of first) == again ]] && num $m && num $d && (( m >= 4000 && m <= 8000 && d == 1 )) \
+  && echo "PASS phase A: the first apply to the stopped host waits once: ${m} ms, queued" \
   || { echo "FAIL first: $(line_of first)"; fail=1; }
-h=$(ms_of held)
-[[ $(answer_of held) == again && $h -lt 50 && $(depth_of held) == $(depth_of first) ]] \
-  && echo "PASS the next apply is held: ${h} ms, nothing sent" || { echo "FAIL held: $(line_of held)"; fail=1; }
-pr=$(ms_of probe)
-[[ $(answer_of probe) == again && $pr -lt 50 && $(depth_of probe) == $(( $(depth_of held) + 1 )) ]] \
-  && echo "PASS the recheck probe is queued without waiting: ${pr} ms" || { echo "FAIL probe: $(line_of probe)"; fail=1; }
-[[ $(answer_of late) == answered && $(depth_of late) == 0 ]] \
+m=$(ms_of held) d=$(depth_of held)
+[[ $(answer_of held) == again ]] && num $m && num $d && (( m < 50 && d == 1 )) \
+  && echo "PASS the next apply is held: ${m} ms, nothing sent" || { echo "FAIL held: $(line_of held)"; fail=1; }
+m=$(ms_of probe) d=$(depth_of probe)
+[[ $(answer_of probe) == again ]] && num $m && num $d && (( m < 50 && d == 2 )) \
+  && echo "PASS the recheck probe is queued without waiting: ${m} ms" || { echo "FAIL probe: $(line_of probe)"; fail=1; }
+d=$(depth_of late)
+says "agent-silence $HP drainedA true\$" 1 && [[ $(answer_of late) == answered ]] && num $d && (( d == 0 )) \
   && echo "PASS the continued host drains its queue and answers the key read" || { echo "FAIL late: $(line_of late)"; fail=1; }
-[[ $(grep -c "^engine: agent $HP unanswered: holding requests (no-ack)" $out/silence.out) == 2 ]] \
-  && echo "PASS engine says unanswered (both phases)" || { echo "FAIL unanswered lines"; fail=1; }
-grep -q "^engine: agent $HP answers again after" $out/silence.out \
-  && echo "PASS engine says answers again" || { echo "FAIL no answers-again line"; fail=1; }
-f2=$(ms_of first2)
-[[ $(answer_of first2) == again && $f2 -ge 4000 && $f2 -le 8000 ]] \
-  && echo "PASS phase B: the stopped host is waited on once: ${f2} ms" || { echo "FAIL first2: $(line_of first2)"; fail=1; }
-r=$(ms_of restore)
-[[ $(answer_of restore) == again && $r -lt 50 && $(depth_of restore) == $(( $(depth_of first2) + 1 )) ]] \
-  && echo "PASS the restore is queued without waiting: ${r} ms" || { echo "FAIL restore: $(line_of restore)"; fail=1; }
-sd=$(ms_of shutdown)
-[[ $sd -lt 50 && $(depth_of shutdown) == $(depth_of restore) ]] \
-  && grep -q "^engine: agent kept $HP: unanswered; its queued restores run when it answers" $out/silence.out \
-  && echo "PASS quit while hung keeps the agent: ${sd} ms" || { echo "FAIL shutdown: $(line_of shutdown)"; fail=1; }
-grep "^agent-silence $HP row:" $out/silence.out | grep -q "lastStatus=2" \
+says "engine: agent $HP unanswered: holding requests (no-ack)" 2 && says "engine: agent $HP answers again after" 1 \
+  && echo "PASS engine says unanswered (A and B) and answers again (A)" || { echo "FAIL phase A/B silence lines"; fail=1; }
+m=$(ms_of first2) d=$(depth_of first2)
+[[ $(answer_of first2) == again ]] && num $m && num $d && (( m >= 4000 && m <= 8000 && d == 1 )) \
+  && echo "PASS phase B: the stopped host is waited on once: ${m} ms" || { echo "FAIL first2: $(line_of first2)"; fail=1; }
+m=$(ms_of restore) d=$(depth_of restore)
+[[ $(answer_of restore) == again ]] && num $m && num $d && (( m < 50 && d == 2 )) \
+  && echo "PASS the restore is queued without waiting: ${m} ms" || { echo "FAIL restore: $(line_of restore)"; fail=1; }
+m=$(ms_of shutdown) d=$(depth_of shutdown)
+num $m && num $d && (( m < 50 && d == 2 )) && says "engine: agent kept $HP: unanswered; its queued restores run when it answers" 1 \
+  && echo "PASS quit while hung keeps the agent: ${m} ms" || { echo "FAIL shutdown: $(line_of shutdown)"; fail=1; }
+says "agent-silence $HP row: .*lastStatus=2" 1 \
   && echo "PASS the queued restore ran when the host continued (lastStatus=2)" \
   || { echo "FAIL row: $(grep "^agent-silence $HP row:" $out/silence.out)"; fail=1; }
-a1=$(ms_of adopt1)
-[[ $(answer_of adopt1) == again && $a1 -ge 4000 && $a1 -le 8000 ]] \
-  && grep -q "^engine: agent $HP unanswered: holding requests (handshake-rcv=" $out/silence.out \
-  && echo "PASS phase C: adopting the hung host's agent waits once: ${a1} ms" || { echo "FAIL adopt1: $(line_of adopt1)"; fail=1; }
-a2=$(ms_of adopt2)
-[[ $(answer_of adopt2) == again && $a2 -lt 50 ]] \
-  && echo "PASS the next adopt attempt returns at once: ${a2} ms" || { echo "FAIL adopt2: $(line_of adopt2)"; fail=1; }
-[[ $(answer_of adopted) == answered ]] && grep -q "^engine: agent adopted $HP " $out/silence.out \
-  && [[ $(grep -c "^engine: agent installed $HP " $out/silence.out) == 1 ]] \
-  && echo "PASS the continued host's agent is adopted, not installed again" \
-  || { echo "FAIL adopted: $(line_of adopted); installs=$(grep -c "^engine: agent installed $HP " $out/silence.out)"; fail=1; }
-[[ $(grep -c "^engine: agent $HP answers again after" $out/silence.out) == 2 ]] \
-  && echo "PASS engine says answers again (phases A and C)" || { echo "FAIL answers-again count"; fail=1; }
+m=$(ms_of adopt1) d=$(depth_of adopt1)
+[[ $(answer_of adopt1) == again ]] && num $m && num $d && (( m >= 4000 && m <= 8000 && d == 1 )) \
+  && says "engine2: agent $HP unanswered: holding requests (handshake-rcv=" 1 \
+  && says "engine2: agent install pending $HP: adopt-pending" 1 \
+  && echo "PASS phase C: adopting the hung host's agent waits once: ${m} ms" || { echo "FAIL adopt1: $(line_of adopt1)"; fail=1; }
+m=$(ms_of adopt2) d=$(depth_of adopt2)
+[[ $(answer_of adopt2) == again ]] && num $m && num $d && (( m < 50 && d == 1 )) \
+  && echo "PASS the next adopt attempt returns at once: ${m} ms, nothing sent" || { echo "FAIL adopt2: $(line_of adopt2)"; fail=1; }
+says "agent-silence $HP drainedC true\$" 1 && [[ $(answer_of adopted) == answered ]] \
+  && says "engine2: agent adopted $HP " 1 && says "engine2: applying $HP $WID\$" 1 \
+  && says "engine: agent installed $HP " 1 && says "engine2: agent installed $HP " 0 \
+  && says "engine2: agent $HP answers again after" 1 \
+  && echo "PASS the continued host's agent is adopted and applies, not installed again" \
+  || { echo "FAIL adopted: $(line_of adopted)"; fail=1; }
+says "engine2: agent removed $HP in" 1 && echo "PASS the adopted agent is removed at the end" \
+  || { echo "FAIL removal: $(grep "^engine2: agent .*$HP" $out/silence.out | tail -2)"; fail=1; }
 
-kill -TERM $HP; sleep 1
-kill -0 $HP 2>/dev/null && { echo "FAIL host survived SIGTERM"; fail=1; } || echo "PASS host exits on SIGTERM"
+if alive $HP; then
+  kill -TERM $HP
+  for i in {1..50}; do alive $HP || break; sleep 0.1; done
+  if alive $HP; then kill -KILL $HP; echo "FAIL host ignored SIGTERM"; fail=1; else echo "PASS host alive to the end, exits on SIGTERM"; fi
+else
+  echo "FAIL host died during the run"; fail=1
+fi
+wait $HP 2>/dev/null; HP=""
 fresh=$(find ~/Library/Logs/DiagnosticReports -name 'hostapp*.ips' -newermt "@$start" 2>/dev/null | head -1)
 [[ -z $fresh ]] && echo "PASS no new hostapp crash report" || { echo "FAIL crash report: $fresh"; fail=1; }
 rm -rf $out
