@@ -87,7 +87,8 @@ public final class AgentEngine: ChangeEngine {
         }
         // The deferral line, in the shape ScanLoop's per-batch dedup knows: the agent answered
         // `deferred` (busy target, wake timer drains) or nothing at all (the transport is not
-        // talking) — said once per set, like the shipped engine says `not-parked`.
+        // talking) — said once per set, like the remote-exec engine (NativeEngine) says
+        // `not-parked`.
         if !again.isEmpty {
             log("skipped (not parked) \(pid) " + again.map(String.init).joined(separator: " "))
         }
@@ -135,8 +136,9 @@ public final class AgentEngine: ChangeEngine {
             let status = holder.client.keyRead(wid: wid)
             let kind = status.map { String(describing: $0) } ?? "nil(\(holder.client.lastOpStage ?? "?"))"
             Diagnostics.debug("op key \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
-            // No answer is a 5 s wait: an agent that missed one will miss the rest, and the scan
-            // loop is serial — stop here rather than hold every other app for 5 s per window.
+            // No answer usually means a 5 s wait (a failed HELLO or send returns nil at once): an
+            // agent that missed one will miss the rest, and the scan loop is serial — stop here
+            // rather than hold every other app for 5 s per window.
             guard status != nil else { break }
             if let state = Self.keyState(status) { states[wid] = state }
         }

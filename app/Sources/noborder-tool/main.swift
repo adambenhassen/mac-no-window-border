@@ -110,8 +110,8 @@ var targetBs: mach_port_name_t = 0
 guard task_get_special_port(tp, 4, &targetBs) == KERN_SUCCESS else { fail("noborder-tool \(pid) target-bootstrap-port failed") }
 // The rendezvous name to look up. A linked agent (tests/agent.sh) registers
 // `com.noborder.rz.<pid>`; a blob agent registers a per-install nonce name the installer
-// reports (AgentInstaller), which tests/blobagent.sh passes in `NOBORDER_RZ_NAME`. The
-// default keeps the linked-agent convention.
+// reports (AgentInstaller), which tests/blobagent.sh and tests/blobops.sh pass in
+// `NOBORDER_RZ_NAME`. The default keeps the linked-agent convention.
 let serviceName = getenv("NOBORDER_RZ_NAME").map { String(cString: $0) } ?? "com.noborder.rz.\(pid)"
 // A linked agent registers at launch in the tool's own bootstrap; a blob installed
 // into a running GUI app registers in the app's private namespace, reachable only
@@ -221,7 +221,8 @@ guard kr == KERN_SUCCESS, hs.msgh.msgh_id == 2003, hs.token == helloToken,
 print("noborder-tool \(pid) handshake ok agent_port=\(hs.descName)")
 let sendRight: mach_port_name_t = hs.descName
 
-// P1b op requests: `op apply <wid> [buttons] [reps]` / `op restore <wid> [reps]`.
+// P1b op requests: `op apply <wid> [buttons] [reps]` / `op restore <wid> [reps]` /
+// `op key <wid> [reps]` (the key read, msgh_id 3003).
 // {gen@24, wid@32, op@40, buttons@48, session@56} over the 24-byte header (64 total);
 // the ACK (msgh_id 3010) answers {gen, wid, status, session}. Sends go through the raw
 // sender at their real size (the forge path's measured-good shape); the receive takes

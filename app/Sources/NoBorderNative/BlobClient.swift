@@ -425,6 +425,9 @@ public final class BlobClient: @unchecked Sendable {
     /// the HELLO/handshake, the op send (kr), or the ACK wait. nil = the last op answered.
     public private(set) var lastOpStage: String?
 
+    /// One apply (`apply`) or restore op for the window, answered by its gen-matched ACK. nil = no
+    /// answer; `.deferred` is a real answer: the agent self-completes the row through its wake
+    /// timer.
     public func op(apply: Bool, wid: UInt32, buttons: UInt64 = 0) -> Status? {
         request(id: apply ? 3001 : 3002, mode: apply ? 1 : 2, wid: wid, buttons: buttons)
     }
@@ -442,7 +445,7 @@ public final class BlobClient: @unchecked Sendable {
         guard let base = agentBase,
               let version = task.readWord(at: base &+ UInt64(AgentBlob.pageSize + AgentBlob.versionSlot))
         else { return false }
-        return version >= 2
+        return version >= AgentBlob.keyReadVersion
     }
 
     /// One request, answered by its gen-matched ACK. nil = no answer; `.deferred` is a real

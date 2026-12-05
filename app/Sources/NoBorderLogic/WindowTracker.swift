@@ -143,8 +143,9 @@ public final class WindowTracker {
     ///
     /// `transitionsAreUser` says this scan ran *because* an activation notification arrived — the
     /// user just switched apps. Every applied window is then re-asserted unconditionally, with no
-    /// key read: at focus-in the app is busy repainting and the read times out (~200 ms, measured
-    /// 2026-10-21), so gating the re-apply on it leaves the repaint standing — the live iTerm bug.
+    /// key read: at focus-in the app is busy repainting and the agent's answer waits behind that
+    /// work (the entry read timed out there, ~200 ms, measured 2026-10-21), so gating the re-apply
+    /// on it leaves the repaint standing — the live iTerm bug.
     /// A user switch never strikes and brings a surrendered window back into service: normal app
     /// switching flips the key state of every applied window, and the three-flap budget burned
     /// itself out on real switching (measured 2026-10-20: 69 surrenders in a live session, the
@@ -169,9 +170,10 @@ public final class WindowTracker {
                 // A user focus kick re-asserts the window unconditionally. The user just switched
                 // apps; the app repaints its decorations around that, and the repaint can land
                 // after the notification's answer (measured live 2026-10-21: switch away from
-                // iTerm and back, the outline standing). The native key read is not consulted here
-                // — at focus-in the app is busy repainting, so the read times out (~200 ms,
-                // answering nothing), and gating the re-apply on it leaves the repaint standing.
+                // iTerm and back, the outline standing). The key read is not consulted here — at
+                // focus-in the app is busy repainting, so the agent's answer waits behind that work
+                // (the entry read timed out there, ~200 ms, measured 2026-10-21), and gating the
+                // re-apply on it leaves the repaint standing.
                 // The agent op is a queued message that drains without a park, so a fresh gen
                 // re-runs the idempotent setters. The read runs only on the timer path below,
                 // where it feeds the repaint-war budget; a user switch is not that war, so it

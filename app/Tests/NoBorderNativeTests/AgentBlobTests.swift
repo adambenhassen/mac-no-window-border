@@ -249,8 +249,8 @@ final class AgentBlobTests: XCTestCase {
         }
     }
 
-    /// The key read (msgh_id 3003): its selector slot is free, the entry resolves `isKeyWindow`
-    /// into it, the callback dispatches 3003, and the manifest says the agent answers it.
+    /// The key read's selector slot lies past `cfMachPortCreateWithPortSlot` (the highest other
+    /// slot), is 8-aligned, and fits inside the state page.
     func testKeyReadSlotIsFreeAndPastEveryOtherSlot() {
         XCTAssertGreaterThanOrEqual(AgentBlob.selIsKeyWindowSlot, AgentBlob.cfMachPortCreateWithPortSlot + 8)
         XCTAssertEqual(AgentBlob.selIsKeyWindowSlot % 8, 0)
@@ -307,10 +307,20 @@ final class AgentBlobTests: XCTestCase {
             cb[$0] == Arc64.ldr(dst: 16, base: 31, offset: 96) && cb[$0 + 1] == Arc64.cmpImm(src: 16, imm: 3)
         })
         let read = target(of: cb, at: gate + 2)
-        XCTAssertEqual(Array(cb[read..<(read + 2)]),
+        // tMsgSend is private to AgentBlob: both calls must load the same table slot.
+        let msgSend = cb[read + 3]
+        XCTAssertEqual(cb[read + 8], msgSend, "both reads go through the one objc_msgSend slot")
+        XCTAssertEqual(Array(cb[read..<(read + 10)]),
                        [Arc64.ldr(dst: 17, base: 31, offset: 64),
-                        Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsAppClassSlot)])
-        XCTAssertEqual(cb[read + 6], Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowSlot))
+                        Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsAppClassSlot),
+                        Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selSharedAppSlot),
+                        msgSend,
+                        Arc64.blr(16),
+                        Arc64.ldr(dst: 17, base: 31, offset: 64),
+                        Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowSlot),
+                        Arc64.ldr(dst: 2, base: 31, offset: 88),
+                        msgSend,
+                        Arc64.blr(16)])
         XCTAssertTrue(isCbz(cb[read + 10], register: 0), "a nil window branches away")
         let notFound = target(of: cb, at: read + 10)
         XCTAssertEqual(Array(cb[notFound..<(notFound + 2)]),
@@ -318,7 +328,11 @@ final class AgentBlobTests: XCTestCase {
                         Arc64.str(src: 16, base: 31, offset: 144)])
         let shift = read + 15
         XCTAssertEqual(cb[shift], Arc64.lsl32(dst: 16, src: 0, amount: 24))
-        XCTAssertEqual(cb[shift - 3], Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selIsKeyWindowSlot))
+        XCTAssertEqual(Array(cb[(read + 11)..<(read + 15)]),
+                       [Arc64.ldr(dst: 17, base: 31, offset: 64),
+                        Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selIsKeyWindowSlot),
+                        msgSend,
+                        Arc64.blr(16)])
         XCTAssertEqual(cb[shift + 1], Arc64.movz(dst: 15, value: UInt16(AgentBlob.statusNotKey)))
         XCTAssertTrue(isCbz(cb[shift + 2], register: 16), "cbz, not cbnz: a clear BOOL keeps notKey")
         XCTAssertEqual(target(of: cb, at: shift + 2), shift + 4)

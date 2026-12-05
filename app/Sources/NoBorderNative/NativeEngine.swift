@@ -85,7 +85,7 @@ public final class NativeEngine: ChangeEngine {
             return [:]
         }
         // One answer bit per window, packed by the generator walking the list: window i of the
-        // batch sits at bit `count-1-i`. A read that ran answers every window it was given.
+        // batch sits at bit `count-1-i`. An entry that ran answered every window it was given.
         let count = windows.count
         var states: [UInt32: Bool] = [:]
         for (i, wid) in windows.enumerated() {

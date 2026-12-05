@@ -210,6 +210,8 @@ public enum AgentBlob {
     /// "NOBAGENT" as the first eight bytes of the state page, little-endian.
     public static let magic: UInt64 = 0x544E_4547_4142_4F4E
     public static let version: UInt64 = 2   // 2: answers the key read (msgh_id 3003)
+    /// The first manifest version that answers the key read (msgh_id 3003).
+    public static let keyReadVersion: UInt64 = 2
     public static let magicSlot = 0
     public static let versionSlot = 8
     public static let codeLenSlot = 16
@@ -1048,8 +1050,8 @@ private extension AgentBlob.Assembler {
               Arc64.str(src: 2, base: 17, offset: AgentBlob.dbgSizeSlot),
               Arc64.ldr32(dst: 16, base: 1, offset: 20),
               Arc64.cmpImm(src: 16, imm: 2004)])
-        // 2004 is HELLO; 3001/3002 are op requests; 3003 is the key read; 2001 pings and everything else go to the
-        // "ping" label below, which answers 2001 and drops the rest.
+        // 2004 is HELLO; 3001/3002 are op requests; 3003 is the key read; 2001 pings and
+        // everything else go to the "ping" label below, which answers 2001 and drops the rest.
         branch(.cond(0), "hello")
         emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
               Arc64.cmpImm(src: 16, imm: 3001)])
@@ -1219,9 +1221,11 @@ private extension AgentBlob.Assembler {
         // The op path (P1b): apply/restore requests (msgh_id 3001/3002, 64 bytes) mutate the
         // window through the ObjC runtime — the same shipped apply set as the remote-exec engine
         // (shadow off, corner 0.01, decoration off, buttons per mask) — and answer a 56-byte ACK
-        // {gen, wid, status, session}. Mutations run only with the run loop in its default mode
+        // {gen, wid, status, session}. The key read (3003, same 64 bytes) takes this path too but
+        // no row: it only reads. Mutations run only with the run loop in its default mode
         // and depth 0 (the codex gate: commonModes is not a safety predicate); anything else is
-        // deferred with the row marked pending, and any later request completes pending rows.
+        // deferred with the row marked pending, and only the wake timer's 4001 drain completes
+        // pending rows.
         // Every live value lives in a frame slot and is reloaded after every call.
         label("opK")
         emit([Arc64.movz(dst: 9, value: 3)])

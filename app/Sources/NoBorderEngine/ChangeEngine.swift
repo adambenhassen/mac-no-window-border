@@ -37,8 +37,9 @@ public protocol ChangeEngine: AnyObject {
     ///
     /// The answer is only ever about what a read saw: a busy app, an unreachable target, a process
     /// with no AppKit — all report the empty dictionary, because the caller's answer to "the read
-    /// did not run" is to leave the window as it is and ask again on a later scan. A read that ran
-    /// answers every window it was given, key and not-key alike.
+    /// did not run" is to leave the window as it is and ask again on a later scan. The answer may be
+    /// partial: a window missing from it was not read (the agent did not answer, or the window was
+    /// not found), and the caller leaves it as it is.
     func keyWindows(pid: pid_t, windows: [UInt32]) -> [UInt32: Bool]
 
     /// Release everything held on other processes: their task ports, their scratch memory.

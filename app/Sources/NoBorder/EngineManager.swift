@@ -57,8 +57,8 @@ final class EngineManager: ObservableObject {
     // Publication state (user decision 2026-10-21): the app runs on the resident agent. The
     // changes are messages to a CFMachPort source in the target's own run loop — no thread
     // entry per change; the dispatched entry (the Phase-0 hardened shape, poison.sh green)
-    // runs only for agent install/removal and the 2 s-floored key reads. Quit removes every
-    // installed agent, and restores every window it changed first.
+    // runs only for agent install/removal. The key reads are messages to the agent too. Quit
+    // removes every installed agent, and restores every window it changed first.
 
     /// Said once per scan session, in the app's log, before the loop asks for anything: the mode,
     /// and the recovery path for windows an older, injecting build left changed (verdict 4,
@@ -127,9 +127,9 @@ final class EngineManager: ObservableObject {
 
     private func start() {
         guard loop == nil else { return }
-        // The resident-agent engine: changes are messages to the agent;
-        // key reads ride the shipped floored path. The loop's log closure is the one path
-        // lines take to the file, and the engine's refusals speak through it too.
+        // The resident-agent engine: changes and key reads are messages to the agent. The loop's
+        // log closure is the one path lines take to the file, and the engine's refusals speak
+        // through it too.
         let engineLog = fileLog
         // The engine reports every refusal on every scan; the loop's `engineLog()` says each one
         // once (per process, or per set of deferred windows). The engine is built before the

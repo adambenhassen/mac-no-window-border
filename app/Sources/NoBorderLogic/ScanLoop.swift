@@ -161,8 +161,9 @@ public final class ScanLoop {
     ///
     /// A kick's cycle re-asserts every applied window without a key read (`cycle(isUserKick:)`
     /// → `transitionsAreUser`): the activation says a focus change just happened, the app is busy
-    /// repainting at that moment so a read would only time out, and the re-apply must not wait on
-    /// it. The read belongs to the timer path, which catches a repaint with no user behind it.
+    /// repainting at that moment so the agent's answer to a read waits behind that work, and the
+    /// re-apply must not wait on it. The read belongs to the timer path, which catches a repaint
+    /// with no user behind it.
     public func kick() {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }   // a stop is the end: no cycles after it
@@ -225,7 +226,8 @@ public final class ScanLoop {
         // A floored re-assert asks for every applied window's change again with no key read: a
         // silent re-decoration (iTerm rebuilding its tab-bar titlebar on a tab open, 2026-10-21) is
         // not a focus change and not a key transition, so neither the kick nor the read catches it,
-        // and the read times out on the busy app it bites. One re-assert per `reassertInterval`.
+        // and the read, answered in the app's run loop, waits behind the busy app it bites. One
+        // re-assert per `reassertInterval`.
         let doReassert = !isUserKick && at - lastReassert >= reassertInterval
         if doReassert { lastReassert = at }
         var keyStates: [UInt32: Bool] = [:]
