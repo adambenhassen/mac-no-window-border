@@ -229,9 +229,9 @@ public final class ScanLoop {
         let doReassert = !isUserKick && at - lastReassert >= reassertInterval
         if doReassert { lastReassert = at }
         var keyStates: [UInt32: Bool] = [:]
-        // A key read is an entry into the app: it needs the app's main thread parked, and at
-        // focus-in the app is busy repainting, so the read times out (~200 ms, measured
-        // 2026-10-21) and queues behind the app's own work. A focus kick does not read — it
+        // A key read is a message to the app's agent, answered in its run loop: at focus-in
+        // the app is busy repainting, so the answer waits behind the app's own work (the entry
+        // path timed out there, ~200 ms, measured 2026-10-21). A focus kick does not read — it
         // re-asserts applied windows unconditionally (WindowTracker.update, transitionsAreUser).
         // The read runs only on the timer path, where it detects an app repainting our change on
         // its own (a repaint war — AppKit's rim, iTerm's outline, both measured 2026-10-20) and

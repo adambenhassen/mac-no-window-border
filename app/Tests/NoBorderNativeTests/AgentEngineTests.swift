@@ -28,4 +28,14 @@ final class AgentEngineTests: XCTestCase {
         child.waitUntilExit()
         XCTAssertNil(BlobClient.procStart(pid), "an exited, reaped process has no start")
     }
+
+    /// Only the agent's two key answers are key state; anything else is no answer, and the
+    /// scan loop leaves the window as it is.
+    func testKeyStateIsOnlyTheAgentsKeyAnswers() {
+        XCTAssertEqual(AgentEngine.keyState(.isKey), true)
+        XCTAssertEqual(AgentEngine.keyState(.notKey), false)
+        XCTAssertNil(AgentEngine.keyState(.notFound))
+        XCTAssertNil(AgentEngine.keyState(.applied))
+        XCTAssertNil(AgentEngine.keyState(nil))
+    }
 }

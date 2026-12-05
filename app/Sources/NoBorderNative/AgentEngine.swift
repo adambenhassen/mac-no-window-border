@@ -7,8 +7,8 @@ import NoBorderEngine
 /// timer drains), which is the contract ScanLoop already honors: a deferred window is
 /// handed back and asked for on a later scan.
 ///
-/// The key reads stay on the shipped path (NativeEngine): the in-app key observers are the
-/// next step, and a key read is one floored (2 s) remote-exec per app, not per change.
+/// The key reads are messages too (msgh_id 3003): the engine stops an app's main thread only to
+/// install or remove its agent.
 public final class AgentEngine: ChangeEngine {
     private final class Holder {
         let client: BlobClient
@@ -52,7 +52,6 @@ public final class AgentEngine: ChangeEngine {
     private var saidOp: Set<String> = []
     /// Failed install attempts per pid: drives the ramped stop budget (see `holderFor`).
     private var installAttempts: [pid_t: Int] = [:]
-    private let keyReader = NativeEngine(log: { _ in })
     /// Refusals go here once per fact. The scan loop's own dedup (`ScanLoop.say`) collapses the
     /// per-cycle repeats of the same line; this is the engine speaking, as every engine does.
     private let log: (String) -> Void
@@ -88,7 +87,7 @@ public final class AgentEngine: ChangeEngine {
         }
         // The deferral line, in the shape ScanLoop's per-batch dedup knows: the agent answered
         // `deferred` (busy target, wake timer drains) or nothing at all (the transport is not
-        // talking) — said once per set, like NativeEngine says `not-parked`.
+        // talking) — said once per set, like the shipped engine says `not-parked`.
         if !again.isEmpty {
             log("skipped (not parked) \(pid) " + again.map(String.init).joined(separator: " "))
         }
@@ -121,8 +120,32 @@ public final class AgentEngine: ChangeEngine {
         return again
     }
 
+    /// The key state, asked of the resident agent: one message per window, answered on the app's
+    /// main thread in its run loop — no thread entry, no stop. An app with no agent yet, or an
+    /// agent adopted from a build that predates the read, answers nothing: the scan loop leaves
+    /// those windows as they are.
     public func keyWindows(pid: pid_t, windows: [UInt32]) -> [UInt32: Bool] {
-        keyReader.keyWindows(pid: pid, windows: windows)
+        lock.lock()
+        let holder = holders[pid]
+        lock.unlock()
+        guard let holder, holder.base != nil, holder.client.readsKeys else { return [:] }
+        var states: [UInt32: Bool] = [:]
+        for wid in windows {
+            let began = Self.now()
+            let status = holder.client.keyRead(wid: wid)
+            let kind = status.map { String(describing: $0) } ?? "nil(\(holder.client.lastOpStage ?? "?"))"
+            Diagnostics.debug("op key \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
+            if let state = Self.keyState(status) { states[wid] = state }
+        }
+        return states
+    }
+
+    static func keyState(_ status: BlobClient.Status?) -> Bool? {
+        switch status {
+        case .isKey: return true
+        case .notKey: return false
+        default: return nil
+        }
     }
 
     /// Release everything: remove every installed agent (P1d removal: the run loop loses
