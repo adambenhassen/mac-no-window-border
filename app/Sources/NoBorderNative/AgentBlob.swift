@@ -209,7 +209,7 @@ public enum AgentBlob {
     // The manifest, at the top of the state page.
     /// "NOBAGENT" as the first eight bytes of the state page, little-endian.
     public static let magic: UInt64 = 0x544E_4547_4142_4F4E
-    public static let version: UInt64 = 1
+    public static let version: UInt64 = 2   // 2: answers the key read (msgh_id 3003)
     public static let magicSlot = 0
     public static let versionSlot = 8
     public static let codeLenSlot = 16
@@ -308,6 +308,9 @@ public enum AgentBlob {
     public static let statusUnsupported: UInt64 = 6
     public static let statusTableFull: UInt64 = 7
     public static let statusNoOriginal: UInt64 = 8
+    /// The key read's answers (msgh_id 3003): the window's `isKeyWindow`.
+    public static let statusIsKey: UInt64 = 9
+    public static let statusNotKey: UInt64 = 10
     // The entry's selector-loop bookkeeping. Every cursor and the count live in state and are
     // re-loaded after each call: x0-x15 are all caller-saved (measured 2026-10-21: the loop
     // first kept them in registers, `sel_registerName` clobbered the count, and the store
@@ -371,6 +374,8 @@ public enum AgentBlob {
     /// CFMachPortCreateWithPort, installer-prefilled (out of the 22-entry function table, like the
     /// P1e/P1f functions, so cbAddrSlot=240 and the offsets below it do not move).
     public static let cfMachPortCreateWithPortSlot = 2984
+    /// `isKeyWindow` (entry-resolved, selector name index 21): the key read's getter.
+    public static let selIsKeyWindowSlot = 2992
 
     public struct Built {
         public var code: [UInt32]
@@ -455,7 +460,9 @@ public enum AgentBlob {
                         // subclass object_getClass would return), the NSWindow class name (whose
                         // setHasShadow: IMP is the override's tail-call target), and `windowNumber`
                         // (the override IMP's guard against a stale, address-reused row).
-                        "class", "NSWindow", "windowNumber"]
+                        "class", "NSWindow", "windowNumber",
+                        // The key read (msgh_id 3003): resolved individually after windowNumber.
+                        "isKeyWindow"]
         var namesBlock = [UInt8]()
         for name in selNames {
             var bytes = Array(name.utf8)
@@ -763,6 +770,19 @@ private extension AgentBlob.Assembler {
               Arc64.str(src: 0, base: 17, offset: AgentBlob.selWindowNumberSlot),
               // x0 held the SEL; the code below addresses state through x0. Restore it.
               Arc64.ldr(dst: 0, base: 31, offset: 56)])
+        // Resolve `isKeyWindow` (index 21) → selIsKeyWindowSlot (the key read, msgh_id 3003).
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selNameCursorSlot),
+              Arc64.addImmBytes(dst: 1, src: 1, imm: 32),   // "windowNumber" -> "isKeyWindow"
+              Arc64.str(src: 1, base: 17, offset: AgentBlob.selNameCursorSlot),
+              Arc64.movReg(dst: 0, src: 1),
+              Arc64.ldr(dst: 16, base: 17, offset: tSelReg),
+              Arc64.blr(16)])
+        branch(.cbz(src: 0, nonzero: false), "failSel")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+              Arc64.str(src: 0, base: 17, offset: AgentBlob.selIsKeyWindowSlot),
+              // x0 held the SEL; the code below addresses state through x0. Restore it.
+              Arc64.ldr(dst: 0, base: 31, offset: 56)])
         // Sandbox rendezvous: when the controller planted a receive right (plantedPort != 0), wrap
         // it with CFMachPortCreateWithPort — no bootstrap port, no service name, no register, so a
         // sandboxed app (which may not bootstrap_register — err 1100) comes up live. Otherwise the
@@ -1028,7 +1048,7 @@ private extension AgentBlob.Assembler {
               Arc64.str(src: 2, base: 17, offset: AgentBlob.dbgSizeSlot),
               Arc64.ldr32(dst: 16, base: 1, offset: 20),
               Arc64.cmpImm(src: 16, imm: 2004)])
-        // 2004 is HELLO; 3001/3002 are op requests; 2001 pings and everything else go to the
+        // 2004 is HELLO; 3001/3002 are op requests; 3003 is the key read; 2001 pings and everything else go to the
         // "ping" label below, which answers 2001 and drops the rest.
         branch(.cond(0), "hello")
         emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
@@ -1037,6 +1057,9 @@ private extension AgentBlob.Assembler {
         emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
               Arc64.cmpImm(src: 16, imm: 3002)])
         branch(.cond(0), "opR")
+        emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
+              Arc64.cmpImm(src: 16, imm: 3003)])
+        branch(.cond(0), "opK")
         emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
               Arc64.cmpImm(src: 16, imm: 4001)])   // the wake timer's internal APPLY_PENDING
         branch(.cond(0), "drainPending")
@@ -1200,6 +1223,9 @@ private extension AgentBlob.Assembler {
         // and depth 0 (the codex gate: commonModes is not a safety predicate); anything else is
         // deferred with the row marked pending, and any later request completes pending rows.
         // Every live value lives in a frame slot and is reloaded after every call.
+        label("opK")
+        emit([Arc64.movz(dst: 9, value: 3)])
+        branch(.plain, "opGo")
         label("opA")
         emit([Arc64.movz(dst: 9, value: 1)])
         branch(.plain, "opGo")
@@ -1238,6 +1264,10 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 0, base: 31, offset: 112),
               Arc64.cmpReg(lhs: 0, rhs: 16)])
         branch(.cond(1), "ret")   // forged/stale session: counted, silent
+        // The key read takes no row: no table, no mode gate, no depth — a getter.
+        emit([Arc64.ldr(dst: 16, base: 31, offset: 96),
+              Arc64.cmpImm(src: 16, imm: 3)])
+        branch(.cond(0), "keyRead")
         // Row scan: find wid; if absent and apply, the first free row.
         emit([Arc64.movz(dst: 15, value: UInt16(AgentBlob.opTableCount)),
               Arc64.str(src: 15, base: 31, offset: 144),
@@ -1976,6 +2006,38 @@ private extension AgentBlob.Assembler {
         branch(.plain, "ack")
         label("ackDeferred")
         emit([Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusDeferred)),
+              Arc64.str(src: 16, base: 31, offset: 144)])
+        branch(.plain, "ack")
+        // The key read (msgh_id 3003): [NSApp windowWithWindowNumber:] then isKeyWindow, on the
+        // main thread in the run loop — the read the remote-exec path did with a thread entry.
+        // No row, no mutation, so no mode gate and no depth: a getter is safe in any mode.
+        label("keyRead")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsAppClassSlot),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selSharedAppSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowSlot),
+              Arc64.ldr(dst: 2, base: 31, offset: 88),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16)])
+        branch(.cbz(src: 0, nonzero: false), "keyNotFound")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selIsKeyWindowSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16),
+              // BOOL is the low byte; the ABI does not promise the bits above it. Shift it to the
+              // top of w16 (a 32-bit write clears x16's upper half) so cbz tests the BOOL alone.
+              Arc64.lsl32(dst: 16, src: 0, amount: 24),
+              Arc64.movz(dst: 15, value: UInt16(AgentBlob.statusNotKey))])
+        branch(.cbz(src: 16, nonzero: false), "keyStore")
+        emit([Arc64.movz(dst: 15, value: UInt16(AgentBlob.statusIsKey))])
+        label("keyStore")
+        emit([Arc64.str(src: 15, base: 31, offset: 144)])
+        branch(.plain, "ack")
+        label("keyNotFound")
+        emit([Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusNotFound)),
               Arc64.str(src: 16, base: 31, offset: 144)])
         branch(.plain, "ack")
         // The op ACK: 56 bytes, plain 0x13, msgh_id 3010, {gen, wid, status, session}. The send

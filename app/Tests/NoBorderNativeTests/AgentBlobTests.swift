@@ -170,6 +170,7 @@ final class AgentBlobTests: XCTestCase {
         if word & 0xFFE0_FC00 == 0x8B00_0000 { return add("add", writes: [rd(word)]) }
         if word & 0x7FE0_FC00 == 0x1AC0_0800 { return add("udiv", writes: [rd(word)]) }
         if word & 0x7FE0_8000 == 0x1B00_0000 { return add("madd", writes: [rd(word)]) }
+        if word & 0xFF20_0000 == 0x2A00_0000 { return add("orr w", writes: [rd(word)]) }   // lsl32
         if word & 0xFFC0_0000 == 0xF100_0000 { return add("cmp imm") }   // subs XZR: Rd/imm/Rn excluded
         if word & 0xFFE0_0000 == 0xEB00_0000 { return add("cmp reg") }
         if word & 0xFFC0_0000 == 0xD100_0000, rd(word) == 31, rn(word) == 31 {
@@ -246,6 +247,93 @@ final class AgentBlobTests: XCTestCase {
                 XCTAssertEqual(sp, 0, "\(label)+\(index * 4): \(label) does not balance its stack (\(sp))")
             }
         }
+    }
+
+    /// The key read (msgh_id 3003): its selector slot is free, the entry resolves `isKeyWindow`
+    /// into it, the callback dispatches 3003, and the manifest says the agent answers it.
+    func testKeyReadSlotIsFreeAndPastEveryOtherSlot() {
+        XCTAssertGreaterThanOrEqual(AgentBlob.selIsKeyWindowSlot, AgentBlob.cfMachPortCreateWithPortSlot + 8)
+        XCTAssertEqual(AgentBlob.selIsKeyWindowSlot % 8, 0)
+        XCTAssertLessThan(AgentBlob.selIsKeyWindowSlot + 8, AgentBlob.pageSize)
+    }
+
+    /// The word index a `b`, `b.cond` or `cbz` at `index` jumps to.
+    private func target(of words: [UInt32], at index: Int) -> Int {
+        let word = words[index]
+        if word & 0xFC00_0000 == 0x1400_0000 {                                   // b: imm26
+            return index + Int(Int32(bitPattern: (word & 0x03FF_FFFF) << 6) >> 6)
+        }
+        return index + Int(Int32(bitPattern: ((word >> 5) & 0x7FFFF) << 13) >> 13)   // imm19
+    }
+
+    /// The entry resolves the selector 32 bytes past `windowNumber` — the next name in the block,
+    /// which is `isKeyWindow` — and stores it in its slot.
+    func testTheEntryResolvesIsKeyWindowIntoItsSlot() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let entry = Array(built.code[0..<built.entryWordCount])
+        let store = try XCTUnwrap(entry.firstIndex(of: Arc64.str(src: 0, base: 17, offset: AgentBlob.selIsKeyWindowSlot)))
+        XCTAssertEqual(entry[store - 1], Arc64.ldr(dst: 17, base: 31, offset: 56))
+        XCTAssertEqual(entry[store - 3], Arc64.blr(16), "the sel_registerName call")
+        XCTAssertEqual(entry[store - 6], Arc64.str(src: 1, base: 17, offset: AgentBlob.selNameCursorSlot))
+        XCTAssertEqual(entry[store - 7], Arc64.addImmBytes(dst: 1, src: 1, imm: 32), "one name on")
+        let number = try XCTUnwrap(entry.firstIndex(of: Arc64.str(src: 0, base: 17, offset: AgentBlob.selWindowNumberSlot)))
+        XCTAssertEqual(entry[number - 7], Arc64.addImmBytes(dst: 1, src: 1, imm: 32), "windowNumber steps on too")
+        XCTAssertLessThan(number, store, "windowNumber first, then isKeyWindow")
+        let text = String(decoding: built.code.withUnsafeBytes { Array($0) }, as: UTF8.self)
+        let numberName = try XCTUnwrap(text.range(of: "windowNumber\0"))
+        let keyName = try XCTUnwrap(text.range(of: "isKeyWindow\0"))
+        XCTAssertEqual(text.utf8.distance(from: numberName.lowerBound, to: keyName.lowerBound), 32,
+                       "isKeyWindow is the name after windowNumber")
+    }
+
+    /// 3003 reaches opGo as mode 3; after the session gate mode 3 takes the read path; a nil
+    /// window answers notFound; the getter's BOOL picks notKey or isKey; both reach the one ACK,
+    /// which copies the status slot into the message.
+    func testTheKeyReadIsDispatchedReadAndAnswered() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let cbStart = built.cbOff / 4
+        let cb = Array(built.code[cbStart..<(cbStart + built.cbWordCount)])
+        func isCbz(_ word: UInt32, register: UInt32) -> Bool { word & 0x7F00_001F == 0x3400_0000 | register }
+        let cmpKey = try XCTUnwrap(cb.firstIndex(of: Arc64.cmpImm(src: 16, imm: 3003)))
+        let cmpApply = try XCTUnwrap(cb.firstIndex(of: Arc64.cmpImm(src: 16, imm: 3001)))
+        let opK = target(of: cb, at: cmpKey + 1)
+        let opA = target(of: cb, at: cmpApply + 1)
+        XCTAssertEqual(cb[opK], Arc64.movz(dst: 9, value: 3))
+        XCTAssertEqual(cb[opA], Arc64.movz(dst: 9, value: 1))
+        let opGo = target(of: cb, at: opA + 1)
+        XCTAssertEqual(target(of: cb, at: opK + 1), opGo, "both reach opGo")
+        XCTAssertEqual(cb[opGo], Arc64.strZero(base: 31, offset: 56), "opGo clears the drain flag")
+        let gate = try XCTUnwrap((0..<(cb.count - 1)).first {
+            cb[$0] == Arc64.ldr(dst: 16, base: 31, offset: 96) && cb[$0 + 1] == Arc64.cmpImm(src: 16, imm: 3)
+        })
+        let read = target(of: cb, at: gate + 2)
+        XCTAssertEqual(Array(cb[read..<(read + 2)]),
+                       [Arc64.ldr(dst: 17, base: 31, offset: 64),
+                        Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsAppClassSlot)])
+        XCTAssertEqual(cb[read + 6], Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowSlot))
+        XCTAssertTrue(isCbz(cb[read + 10], register: 0), "a nil window branches away")
+        let notFound = target(of: cb, at: read + 10)
+        XCTAssertEqual(Array(cb[notFound..<(notFound + 2)]),
+                       [Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusNotFound)),
+                        Arc64.str(src: 16, base: 31, offset: 144)])
+        let shift = read + 15
+        XCTAssertEqual(cb[shift], Arc64.lsl32(dst: 16, src: 0, amount: 24))
+        XCTAssertEqual(cb[shift - 3], Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selIsKeyWindowSlot))
+        XCTAssertEqual(cb[shift + 1], Arc64.movz(dst: 15, value: UInt16(AgentBlob.statusNotKey)))
+        XCTAssertTrue(isCbz(cb[shift + 2], register: 16), "cbz, not cbnz: a clear BOOL keeps notKey")
+        XCTAssertEqual(target(of: cb, at: shift + 2), shift + 4)
+        XCTAssertEqual(cb[shift + 3], Arc64.movz(dst: 15, value: UInt16(AgentBlob.statusIsKey)))
+        XCTAssertEqual(cb[shift + 4], Arc64.str(src: 15, base: 31, offset: 144))
+        let ack = target(of: cb, at: shift + 5)
+        XCTAssertEqual(target(of: cb, at: notFound + 2), ack, "notFound reaches the same ACK")
+        XCTAssertEqual(cb[ack], Arc64.ldr(dst: 16, base: 31, offset: 56), "the ACK path's drain check")
+        XCTAssertTrue((ack..<(cb.count - 1)).contains {
+            cb[$0] == Arc64.ldr(dst: 16, base: 31, offset: 144) && cb[$0 + 1] == Arc64.str(src: 16, base: 31, offset: 40)
+        }, "the ACK copies the status slot into the message")
+    }
+
+    func testTheManifestSaysTheAgentAnswersKeyReads() {
+        XCTAssertEqual(AgentBlob.version, 2)
     }
 
     /// The whole code page, both functions: stores land on the stack (sp), the state page (x17),
