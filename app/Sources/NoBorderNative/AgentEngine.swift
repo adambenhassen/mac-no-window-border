@@ -44,19 +44,6 @@ public final class AgentEngine: ChangeEngine {
         installErr == 1100
     }
 
-    /// The kernel's start time for a live pid; nil when the pid is gone.
-    private static func procStart(_ pid: pid_t) -> UInt64? {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        var info = proc_bsdinfo()
-        var size = MemoryLayout<proc_bsdinfo>.size
-        let len = u_int(mib.count)
-        let kr = mib.withUnsafeMutableBufferPointer { pointer in
-            sysctl(pointer.baseAddress!, len, &info, &size, nil, 0)
-        }
-        guard kr == 0, size > 0 else { return nil }
-        return UInt64(info.pbi_start_tvsec)
-    }
-
     private let lock = NSLock()
     private var holders: [pid_t: Holder] = [:]
     /// Op-result diagnostics said once per (pid, kind): the engine's deferral line says a
@@ -157,14 +144,14 @@ public final class AgentEngine: ChangeEngine {
         }
     }
 
-    /// Agents in live processes: installed, waiting on a queued install, refused. Liveness is
-    /// `kill(pid, 0)`: `procStart` cannot say (its sysctl answers ENOMEM, measured 2026-12-05).
+    /// Agents in the processes they were installed in, still running: installed, waiting on a
+    /// queued install, refused.
     public var summary: String {
         lock.lock()
         let all = holders
         lock.unlock()
         var installed = 0, pending = 0, refused = 0
-        for (pid, holder) in all where kill(pid, 0) == 0 {
+        for (pid, holder) in all where holder.start != nil && BlobClient.procStart(pid) == holder.start {
             if holder.base != nil { installed += 1 } else if holder.client.isPendingInstall { pending += 1 } else { refused += 1 }
         }
         return "agents: \(installed) installed, \(pending) pending, \(refused) refused"
@@ -187,14 +174,14 @@ public final class AgentEngine: ChangeEngine {
     }
 
     private func holderFor(_ pid: pid_t) -> Holder? {
-        let start = Self.procStart(pid)
+        let start = BlobClient.procStart(pid)
         lock.lock()
         if let holder = holders[pid] {
             // Pid reuse (both starts known and different): the old process is gone and its
             // agent went with it. A start we cannot read is not evidence the process died —
-            // killing a working holder over a sysctl hiccup would reinstall an agent whose
+            // killing a working holder over a lookup hiccup would reinstall an agent whose
             // name is already registered.
-            let reused = start != nil && holder.start != start
+            let reused = start != nil && holder.start != nil && holder.start != start
             if !reused && (holder.base != nil || holder.permanentlyRefused) {
                 lock.unlock()
                 return holder    // one client and one agent (or one final refusal) per process
@@ -226,6 +213,12 @@ public final class AgentEngine: ChangeEngine {
                 return holder
             }
             holders.removeValue(forKey: pid)
+            if reused {
+                // A new process: its install attempts start over, and the log says why its agent
+                // is installed again.
+                installAttempts.removeValue(forKey: pid)
+                log("agent dropped \(pid): its process exited and the pid was reused")
+            }
         }
         lock.unlock()
         guard let client = BlobClient(pid: pid) else {

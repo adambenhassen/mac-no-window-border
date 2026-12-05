@@ -15,4 +15,17 @@ final class AgentEngineTests: XCTestCase {
         XCTAssertFalse(AgentEngine.isPermanentRefusal(installErr: 0), "no blob error")
         XCTAssertFalse(AgentEngine.isPermanentRefusal(installErr: 1101), "a name collision: the retry gets a fresh nonce")
     }
+
+    /// The start time binds a holder to its process (pid reuse). The engine's own sysctl copy
+    /// answered ENOMEM for every pid (measured 2026-12-05), so reuse was never detected.
+    func testProcStartNamesALiveProcessStablyAndAnExitedOneNot() throws {
+        let mine = try XCTUnwrap(BlobClient.procStart(getpid()))
+        XCTAssertEqual(BlobClient.procStart(getpid()), mine, "the same process, the same start")
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try child.run()
+        let pid = child.processIdentifier
+        child.waitUntilExit()
+        XCTAssertNil(BlobClient.procStart(pid), "an exited, reaped process has no start")
+    }
 }
