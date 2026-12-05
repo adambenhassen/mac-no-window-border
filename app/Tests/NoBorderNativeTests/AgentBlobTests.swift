@@ -692,4 +692,91 @@ final class AgentBlobTests: XCTestCase {
         XCTAssertFalse(BlobClient.reusesSession(helloDone: true, agentToken: 0, ours: ours),
                        "no session at all")
     }
+
+    /// Every way out of the window change lowers the depth before the callback returns: the
+    /// change runs at depth 1, and an exit that skips depthDown leaves the agent deferring every
+    /// later request and re-arming its 50 ms wake timer for ever (2026-12-05: the "newer
+    /// generation pending" exit went straight to armWake). Walks the callback's branches from the
+    /// depth increment; a path that reaches ret without passing the decrement fails.
+    func testEveryExitFromTheChangeLowersTheDepth() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let cbStart = built.cbOff / 4
+        let cb = Array(built.code[cbStart..<(cbStart + built.cbWordCount)])
+        let up = try XCTUnwrap((0..<(cb.count - 1)).first {
+            cb[$0] == Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.depthSlot)
+                && cb[$0 + 1] == Arc64.addImmBytes(dst: 16, src: 16, imm: 1)
+        })
+        func lowers(_ i: Int) -> Bool {
+            i > 0 && cb[i] == Arc64.subImmBytes(dst: 16, src: 16, imm: 1)
+                && cb[i - 1] == Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.depthSlot)
+        }
+        var seen = Set<Int>(), work = [up + 2], escapes: [Int] = [], lowered = 0
+        while let i = work.popLast() {
+            guard (0..<cb.count).contains(i) else { escapes.append(i); continue }   // left the callback
+            guard seen.insert(i).inserted else { continue }
+            if lowers(i) { lowered += 1; continue }
+            let word = cb[i]
+            if word == 0xD65F_03C0 || word & 0xFFFF_FC1F == 0xD61F_0000 {                    // ret, br
+                escapes.append(i); continue
+            }
+            if word & 0xFC00_0000 == 0x1400_0000 { work.append(target(of: cb, at: i)); continue }   // b
+            if word & 0xFF00_0010 == 0x5400_0000 || word & 0x7E00_0000 == 0x3400_0000 {     // b.cond, cbz/cbnz
+                work.append(target(of: cb, at: i))
+            }
+            work.append(i + 1)
+        }
+        XCTAssertGreaterThan(seen.count, 50, "the walk covered the change path")
+        XCTAssertGreaterThan(lowered, 0, "the walk reaches the depth decrement")
+        XCTAssertEqual(escapes, [], "a path from the depth increment returns without lowering it")
+    }
+
+    /// The newer-generation exit answers deferred through the shared release and depthDown, and
+    /// depthDown sends a deferred answer on to the wake timer.
+    func testANewerGenerationExitReleasesThenArmsTheWake() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let cbStart = built.cbOff / 4
+        let cb = Array(built.code[cbStart..<(cbStart + built.cbWordCount)])
+        func isCond(_ word: UInt32, _ cond: UInt32) -> Bool { word & 0xFF00_001F == 0x5400_0000 | cond }
+        let compare = try XCTUnwrap((0..<(cb.count - 3)).first {
+            cb[$0] == Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowDesiredGen)
+                && cb[$0 + 1] == Arc64.ldr(dst: 1, base: 2, offset: AgentBlob.rowDoneGen)
+                && cb[$0 + 2] == Arc64.cmpReg(lhs: 0, rhs: 1)
+        })
+        XCTAssertTrue(isCond(cb[compare + 3], 0), "b.eq: no newer generation")
+        XCTAssertEqual(target(of: cb, at: compare + 3), compare + 7, "b.eq skips the deferred exit")
+        XCTAssertEqual(Array(cb[(compare + 4)..<(compare + 6)]),
+                       [Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusDeferred)),
+                        Arc64.str(src: 16, base: 31, offset: 144)])
+        // Before the fix compare + 6 is a udiv: decoding it as a branch would index outside cb.
+        guard cb[compare + 6] & 0xFC00_0000 == 0x1400_0000 else {
+            return XCTFail("b: the newer-generation exit branches to the release")
+        }
+        let release = target(of: cb, at: compare + 6)
+        XCTAssertEqual(Array(cb[release..<(release + 3)]),
+                       [Arc64.ldr(dst: 17, base: 31, offset: 64),
+                        Arc64.ldr(dst: 0, base: 31, offset: 128),
+                        Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selReleaseSlot)],
+                       "the newer-generation exit releases the window")
+        // tMsgSend is private to AgentBlob: pin the load's shape (ldr x16, [x17, #imm]), then the call.
+        XCTAssertEqual(cb[release + 3] & 0xFFC0_03FF, 0xF940_0230, "ldr x16, [x17, #msgSend]")
+        XCTAssertEqual(cb[release + 4], Arc64.blr(16), "release is called")
+        let down = try XCTUnwrap((release..<(cb.count - 1)).first {
+            cb[$0] == Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.depthSlot)
+                && cb[$0 + 1] == Arc64.subImmBytes(dst: 16, src: 16, imm: 1)
+        })
+        XCTAssertEqual(cb[down + 2], Arc64.str(src: 16, base: 17, offset: AgentBlob.depthSlot))
+        XCTAssertEqual(Array(cb[(down + 3)..<(down + 5)]),
+                       [Arc64.ldr(dst: 16, base: 31, offset: 144),
+                        Arc64.cmpImm(src: 16, imm: Int(AgentBlob.statusDeferred))])
+        guard isCond(cb[down + 5], 0) else { return XCTFail("b.eq: deferred") }
+        let arm = target(of: cb, at: down + 5)
+        XCTAssertEqual(Array(cb[arm..<(arm + 2)]),
+                       [Arc64.ldr(dst: 17, base: 31, offset: 64),
+                        Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.wakeTimerSlot)], "armWake")
+        guard cb[down + 6] & 0xFC00_0000 == 0x1400_0000 else {
+            return XCTFail("b: every other answer to ack")
+        }
+        XCTAssertEqual(cb[target(of: cb, at: down + 6)], Arc64.ldr(dst: 16, base: 31, offset: 56),
+                       "ack (its drain check)")
+    }
 }

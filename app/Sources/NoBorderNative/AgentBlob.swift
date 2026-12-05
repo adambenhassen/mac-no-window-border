@@ -1947,12 +1947,20 @@ private extension AgentBlob.Assembler {
               Arc64.str(src: 0, base: 2, offset: AgentBlob.rowObject),
               // A newer request accepted DURING this mutation (the depth gate defers it; it
               // raised desiredGen) keeps the row pending — clearing here would drop it on the
-              // floor (codex P1c review 2). doneGen < desiredGen: leave bit 3 set, arm, and
-              // answer deferred; the drain runs the newer generation.
+              // floor (codex P1c review 2). doneGen < desiredGen: leave bit 3 set, answer
+              // deferred, release and lower the depth, then arm; the drain runs the newer generation.
               Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowDesiredGen),
               Arc64.ldr(dst: 1, base: 2, offset: AgentBlob.rowDoneGen),
               Arc64.cmpReg(lhs: 0, rhs: 1)])
-        branch(.cond(1), "armWake")   // b.ne: newer generation pending — the wake must fire
+        branch(.cond(0), "successCurrent")   // b.eq: no newer generation
+        // A newer generation is pending: answer deferred, and leave through the shared release and
+        // depthDown like every exit of the change; depthDown sends a deferred answer on to armWake.
+        // (Branching straight to armWake skipped both: depth stuck at 1, every later request
+        // deferred, the wake timer re-armed for ever, the window's retain leaked.)
+        emit([Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusDeferred)),
+              Arc64.str(src: 16, base: 31, offset: 144)])
+        branch(.plain, "releaseWindow")
+        label("successCurrent")
         emit([
               // clear pending (bit 3) — division parity, set-only-when-clear (codex P1c review)
               Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowFlags),
@@ -2022,7 +2030,12 @@ private extension AgentBlob.Assembler {
         emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.depthSlot),
               Arc64.subImmBytes(dst: 16, src: 16, imm: 1),
-              Arc64.str(src: 16, base: 17, offset: AgentBlob.depthSlot)])
+              Arc64.str(src: 16, base: 17, offset: AgentBlob.depthSlot),
+              // Deferred is only ever set here by the newer-generation exit (every other deferral
+              // happens before the change): it arms the wake, which answers deferred.
+              Arc64.ldr(dst: 16, base: 31, offset: 144),
+              Arc64.cmpImm(src: 16, imm: Int(AgentBlob.statusDeferred))])
+        branch(.cond(0), "armWake")   // b.eq: a newer generation is pending
         branch(.plain, "ack")
         // The status-only ACKs.
         label("ackLastStatus")
