@@ -44,11 +44,24 @@ srights() { $probe agent-portinfo $hp $1 2>/dev/null | command grep -oE "srights
 # it as `serviceName=` and the tool looks it up via NOBORDER_RZ_NAME. (The default,
 # com.noborder.rz.<pid>, is the linked agent's name in tests/agent.sh.)
 use_rzname() { export NOBORDER_RZ_NAME=$(command grep -oE "serviceName=[^ ]+" "$1" | head -1 | cut -d= -f2); }
+# probe_retry <sink> <probe verb> <args…>: one probe entry into the host. A busy host answers
+# not-parked (an install: "refused: entry-not-parked") and nothing ran: try again, as the app does
+# (measured 2026-12-05: under load average 15 the first install was refused and 20 checks failed).
+probe_retry() {
+  local sink=$1 try rc; shift
+  for try in 1 2 3 4 5; do
+    $probe "$@" > $sink 2>&1; rc=$?
+    command grep -q "not-parked" $sink || break
+    sleep 1
+  done
+  (( try > 1 )) && echo "note: $1 needed $try tries (host busy: not-parked)"
+  return $rc
+}
 
 # (1) install gate
 run_host
 sleep 1.2
-$probe agent-install $hp > $out/install.out 2>&1; rc=$?
+probe_retry $out/install.out agent-install $hp; rc=$?
 grep -q "result=ok entryDone=true ready=1" $out/install.out && [[ $rc == 0 ]] \
   && echo "PASS install: $(grep result= $out/install.out)" \
   || { echo "FAIL install: rc=$rc $(grep result= $out/install.out)"; fail=1; }
@@ -101,7 +114,7 @@ grep -q "n=50 ok=50" $out/afterkill.out && [[ $rc == 0 ]] \
 # grow the first agent's send-right count.
 ap=$(agent_port)
 sr_before=$(srights $ap)
-$probe agent-install $hp > $out/dup.out 2>&1
+probe_retry $out/dup.out agent-install $hp
 alive && grep -q "result=ok entryDone=true ready=1" $out/dup.out \
   && echo "PASS duplicate install succeeds with a fresh name, host alive: $(grep -oE 'serviceName=[^ ]+' $out/dup.out)" \
   || { echo "FAIL duplicate install: $(grep result= $out/dup.out) alive=$(alive && echo yes || echo no)"; fail=1; }
@@ -186,7 +199,7 @@ kill_host
 # honest report is the round's p99/max plus survival, and recovery after.
 run_host trackingsig
 sleep 1.2
-$probe agent-install $hp > $out/install3.out 2>&1
+probe_retry $out/install3.out agent-install $hp
 grep -q "result=ok entryDone=true ready=1" $out/install3.out \
   && echo "PASS install before pump: $(grep result= $out/install3.out)" \
   || { echo "FAIL install before pump: $(grep result= $out/install3.out)"; fail=1; }
@@ -217,12 +230,12 @@ kill_host
 # proven by running a noop script on its main thread, not just kill -0.
 run_host
 sleep 1.2
-$probe agent-install-fault $hp > $out/fault.out 2>&1; rc=$?
+probe_retry $out/fault.out agent-install-fault $hp; rc=$?
 grep -q "result=faulted entryDone=false ready=0" $out/fault.out && [[ $rc == 0 ]] \
   && echo "PASS fault-install absorbed: $(grep result= $out/fault.out)" \
   || { echo "FAIL fault-install: rc=$rc $(grep result= $out/fault.out)"; fail=1; }
 wid=$(head -1 $out/host.out | awk '{print $2}')
-$probe run $hp $wid noop > $out/responsive.out 2>&1; rc=$?
+probe_retry $out/responsive.out run $hp $wid noop; rc=$?
 grep -q "result=ok" $out/responsive.out && [[ $rc == 0 ]] \
   && echo "PASS host responsive after fault-install: $(cat $out/responsive.out)" \
   || { echo "FAIL host not responsive after fault-install: rc=$rc $(cat $out/responsive.out)"; fail=1; }
@@ -231,7 +244,7 @@ kill_host
 # (10) SIGTERM: clean exit, no NEW crash report
 run_host
 sleep 1.2
-$probe agent-install $hp > $out/install4.out 2>&1
+probe_retry $out/install4.out agent-install $hp
 use_rzname $out/install4.out
 $tool $hp 50 > $out/term.out 2>&1; rc=$?
 [[ $rc == 0 ]] && echo "PASS pre-kill round: $(tail -1 $out/term.out)" \

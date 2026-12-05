@@ -78,7 +78,11 @@ stop_host
 
 # Review Focus: a call that faults must leave the app alive, parkable, and untouched.
 start_host ""
-out=$($probe run $host $maxwid applied fault)
+for try in 1 2 3 4 5; do   # a just-launched host can still be busy: a not-parked entry ran nothing
+    out=$($probe run $host $maxwid applied fault)
+    [[ "$out" == result=not-parked* ]] || break
+    sleep 0.5
+done
 case "$out" in
     result=faulted*) note "PASS engine catches a fault: $out" ;;
     *) note "FAIL engine catches a fault: $out" ;;
