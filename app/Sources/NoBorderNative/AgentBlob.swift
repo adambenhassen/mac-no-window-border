@@ -256,7 +256,8 @@ public enum AgentBlob {
     // mutation bookkeeping; the per-window op table. Rows are 128 bytes: the desired state,
     // the done state, and the originals captured at the row's FIRST execution (never
     // overwritten — codex P1b verdict), with object identity. Restore without capture mutates
-    // nothing; a row owning originals is never evicted (a full table refuses new work).
+    // nothing; a row owning originals is evicted only once its window is gone (a full table
+    // otherwise refuses new work).
     public static let selWindowSlot = 472     // windowWithWindowNumber:
     public static let selShadowSlot = 480     // setHasShadow:
     public static let selHasShadowSlot = 488  // hasShadow
@@ -1292,9 +1293,10 @@ private extension AgentBlob.Assembler {
               Arc64.cmpImm(src: 0, imm: 2)])
         branch(.cond(0), "ackNoOriginal")
         // Initialize the row at [sp,152] for this apply. Reached by the free-row path and by the
-        // eviction scan (a reused completed-restore row), so it reloads the cursor and clears the
+        // eviction scan (a reused completed-restore or gone-window row), so it reloads the cursor and clears the
         // fields that live outside the capture gate — rowObject and rowAppShadow — which a reused
-        // row would otherwise carry over stale (the orig* fields are re-captured, bit 1 is cleared).
+        // row would otherwise carry over stale, and the captured originals, which a capture leaves at 0
+        // when the window lacks a getter (bit 1 is cleared, so they are captured again).
         label("initRow")
         emit([Arc64.ldr(dst: 2, base: 31, offset: 152),
               Arc64.ldr(dst: 0, base: 31, offset: 88),
@@ -1309,6 +1311,12 @@ private extension AgentBlob.Assembler {
               Arc64.strZero(base: 2, offset: AgentBlob.rowLastStatus),
               Arc64.strZero(base: 2, offset: AgentBlob.rowObject),
               Arc64.strZero(base: 2, offset: AgentBlob.rowAppShadow),
+              Arc64.strZero(base: 2, offset: AgentBlob.rowOrigShadow),
+              Arc64.strZero(base: 2, offset: AgentBlob.rowOrigRadius),
+              Arc64.strZero(base: 2, offset: AgentBlob.rowOrigButton0),
+              Arc64.strZero(base: 2, offset: AgentBlob.rowOrigButton1),
+              Arc64.strZero(base: 2, offset: AgentBlob.rowOrigButton2),
+              Arc64.strZero(base: 2, offset: AgentBlob.rowOrigDecoration),
               Arc64.movz(dst: 0, value: 1),
               Arc64.str(src: 0, base: 2, offset: AgentBlob.rowFlags),
               Arc64.str(src: 2, base: 31, offset: 120)])
@@ -1326,10 +1334,12 @@ private extension AgentBlob.Assembler {
         emit([Arc64.ldr(dst: 0, base: 31, offset: 96),
               Arc64.cmpImm(src: 0, imm: 2)])
         branch(.cond(0), "ackNoOriginal")   // restore with no row: nothing to restore
-        // Apply with no free row: rather than refuse (ackTableFull), reuse a FINISHED row — occupied
-        // (every row is, here), a completed restore (op==2), not pending (flags bit 3 clear). Its
-        // window is already back to normal; only its replay answer is lost. An apply row is live and
-        // a pending row has work outstanding, so neither is evicted. None evictable → ackTableFull.
+        // Apply with no free row: rather than refuse (ackTableFull), reuse a row that serves nothing.
+        // Every row is occupied here. A pending row (flags bit 3) has work outstanding and is never
+        // evicted. A completed restore (op==2) is reusable: its window is already back to normal. An
+        // apply row is reusable only when its window is gone — [NSApp windowWithWindowNumber:] nil:
+        // closed, or never existed (an apply that answered notFound keeps the row it initialized).
+        // Only the reused row's replay answer is lost. None evictable → ackTableFull.
         emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
               Arc64.movz(dst: 15, value: UInt16(AgentBlob.opTableCount)),
               Arc64.str(src: 15, base: 31, offset: 144),
@@ -1340,9 +1350,26 @@ private extension AgentBlob.Assembler {
         emit([Arc64.ldr(dst: 2, base: 31, offset: 152),
               Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowOp),
               Arc64.cmpImm(src: 0, imm: 2)])
-        branch(.cond(1), "evictNext")   // b.ne: not a completed-restore row
-        // not pending: (flags / 8) mod 2 == 0 — division parity, the blob's AND-free idiom.
-        emit([Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowFlags),
+        branch(.cond(0), "evictIdle")   // b.eq: a completed restore — reusable unless pending
+        // An apply row: reusable only if its window is gone. The cursor stays at [sp,152] and the
+        // count at [sp,144] across both calls.
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsAppClassSlot),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selSharedAppSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowSlot),
+              Arc64.ldr(dst: 2, base: 31, offset: 152),
+              Arc64.ldr(dst: 2, base: 2, offset: AgentBlob.rowWid),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16)])
+        branch(.cbz(src: 0, nonzero: true), "evictNext")   // cbnz: the window exists — keep its row
+        // Reusable unless pending, checked after the calls so the row is read as it is now:
+        // (flags / 8) mod 2 == 0 — division parity, the blob's AND-free idiom.
+        label("evictIdle")
+        emit([Arc64.ldr(dst: 2, base: 31, offset: 152),
+              Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowFlags),
               Arc64.movz(dst: 3, value: 8),
               Arc64.udiv(dst: 1, lhs: 0, rhs: 3),
               Arc64.movz(dst: 3, value: 2),
@@ -1351,7 +1378,7 @@ private extension AgentBlob.Assembler {
               Arc64.subReg(dst: 1, lhs: 1, rhs: 4),
               Arc64.cmpImm(src: 1, imm: 0)])
         branch(.cond(1), "evictNext")   // b.ne: pending — work outstanding, leave it
-        branch(.plain, "initRow")   // evict: reuse this row (its cursor is already [sp,152])
+        branch(.plain, "initRow")       // reuse this row (its cursor is at [sp,152])
         label("evictNext")
         emit([Arc64.ldr(dst: 2, base: 31, offset: 152),
               Arc64.addImmBytes(dst: 2, src: 2, imm: AgentBlob.opEntryBytes),

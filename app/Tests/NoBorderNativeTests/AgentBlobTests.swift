@@ -504,6 +504,80 @@ final class AgentBlobTests: XCTestCase {
                       "initRow clears the reused row's stale app-shadow request")
     }
 
+    /// A full table reuses an apply row whose window is gone — closed, or never existed (an apply
+    /// that answers notFound keeps the row it initialized). [NSApp windowWithWindowNumber:] is
+    /// asked for the ROW's wid; a live window keeps its row. A completed restore is reusable as
+    /// before. Either way the pending check runs last, after the calls, and a pending row is kept
+    /// (2026-12-05: rows of gone windows were never freed, so 16 of them made every new window in
+    /// the app answer table-full).
+    func testAFullTableReusesTheRowOfAGoneWindow() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let cbStart = built.cbOff / 4
+        let cb = Array(built.code[cbStart..<(cbStart + built.cbWordCount)])
+        func isCond(_ word: UInt32, _ cond: UInt32) -> Bool { word & 0xFF00_001F == 0x5400_0000 | cond }
+        let initRow = try XCTUnwrap((0..<(cb.count - 2)).first {
+            cb[$0] == Arc64.ldr(dst: 2, base: 31, offset: 152)
+                && cb[$0 + 1] == Arc64.ldr(dst: 0, base: 31, offset: 88)
+                && cb[$0 + 2] == Arc64.str(src: 0, base: 2, offset: AgentBlob.rowWid)
+        })
+        let ask = try XCTUnwrap((0..<(cb.count - 2)).first {
+            cb[$0] == Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowSlot)
+                && cb[$0 + 1] == Arc64.ldr(dst: 2, base: 31, offset: 152)
+                && cb[$0 + 2] == Arc64.ldr(dst: 2, base: 2, offset: AgentBlob.rowWid)
+        })
+        let idle = ask + 6, next = ask + 17
+        // The scan's head: a completed restore goes straight to the pending check.
+        XCTAssertEqual(Array(cb[(ask - 10)..<(ask - 7)]),
+                       [Arc64.ldr(dst: 2, base: 31, offset: 152),
+                        Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowOp),
+                        Arc64.cmpImm(src: 0, imm: 2)])
+        XCTAssertTrue(isCond(cb[ask - 7], 0), "b.eq")
+        XCTAssertEqual(target(of: cb, at: ask - 7), idle, "a completed restore: to the pending check")
+        // An apply row: [NSApp sharedApplication], then windowWithWindowNumber: for the row's wid.
+        XCTAssertEqual(Array(cb[(ask - 6)..<(ask - 3)]),
+                       [Arc64.ldr(dst: 17, base: 31, offset: 64),
+                        Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsAppClassSlot),
+                        Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selSharedAppSlot)])
+        XCTAssertEqual(cb[ask + 4], Arc64.blr(16))
+        XCTAssertEqual(cb[ask + 5] & 0xFF00_001F, 0xB500_0000, "cbnz x0: the window exists")
+        XCTAssertEqual(target(of: cb, at: ask + 5), next, "a live window keeps its row")
+        // The pending check, after the calls: parity of flags bit 3, then reuse.
+        XCTAssertEqual(Array(cb[idle..<(idle + 2)]),
+                       [Arc64.ldr(dst: 2, base: 31, offset: 152),
+                        Arc64.ldr(dst: 0, base: 2, offset: AgentBlob.rowFlags)])
+        XCTAssertEqual(cb[ask + 14], Arc64.cmpImm(src: 1, imm: 0))
+        XCTAssertTrue(isCond(cb[ask + 15], 1), "b.ne")
+        XCTAssertEqual(target(of: cb, at: ask + 15), next, "a pending row is kept")
+        XCTAssertEqual(cb[ask + 16] & 0xFC00_0000, 0x1400_0000, "b")
+        XCTAssertEqual(target(of: cb, at: ask + 16), initRow, "an idle restore or gone-window row is reused")
+        XCTAssertEqual(Array(cb[next..<(next + 2)]),
+                       [Arc64.ldr(dst: 2, base: 31, offset: 152),
+                        Arc64.addImmBytes(dst: 2, src: 2, imm: AgentBlob.opEntryBytes)],
+                       "evictNext: on to the next row")
+    }
+
+    /// initRow, the one entry for a fresh or reused row, clears every field a previous window left:
+    /// its identity, its app-shadow request and its captured originals. A capture skips a getter the
+    /// window lacks and leaves the field at 0, so a stale original would be restored onto the next
+    /// window (2026-12-05).
+    func testInitRowClearsEveryStaleField() throws {
+        let built = AgentBlob.build(pid: 4242)
+        let cbStart = built.cbOff / 4
+        let cb = Array(built.code[cbStart..<(cbStart + built.cbWordCount)])
+        let initRow = try XCTUnwrap((0..<(cb.count - 2)).first {
+            cb[$0] == Arc64.ldr(dst: 2, base: 31, offset: 152)
+                && cb[$0 + 1] == Arc64.ldr(dst: 0, base: 31, offset: 88)
+                && cb[$0 + 2] == Arc64.str(src: 0, base: 2, offset: AgentBlob.rowWid)
+        })
+        let end = try XCTUnwrap((initRow..<cb.count).first { cb[$0] == Arc64.str(src: 2, base: 31, offset: 120) })
+        let block = Set(cb[initRow..<end])
+        for field in [AgentBlob.rowObject, AgentBlob.rowAppShadow, AgentBlob.rowOrigShadow,
+                      AgentBlob.rowOrigRadius, AgentBlob.rowOrigButton0, AgentBlob.rowOrigButton1,
+                      AgentBlob.rowOrigButton2, AgentBlob.rowOrigDecoration] {
+            XCTAssertTrue(block.contains(Arc64.strZero(base: 2, offset: field)), "initRow clears offset \(field)")
+        }
+    }
+
     /// Leftover reclaim: the agent magic sits in the 8 bytes immediately before the setHasShadow:
     /// IMP entry, and the observer's install guard reads [curImp-8] (through x1) and compares it to
     /// the blob magic — so an override left by a prior instance (force-kill, no teardown) is
