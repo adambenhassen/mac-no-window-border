@@ -9,3 +9,5 @@ if pgrep -x NoBorder >/dev/null 2>&1; then
   print -u2 -- "It manages tests/hostapp's windows and will corrupt this test. Quit NoBorder, then re-run."
   exit 2
 fi
+# The load, once per script: a timing check that fails under load is measuring the machine.
+print -r -- "load: $(sysctl -n vm.loadavg)"
