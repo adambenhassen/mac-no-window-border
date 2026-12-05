@@ -149,10 +149,10 @@ public final class BlobClient: @unchecked Sendable {
     /// An agent installed by the tool/probe under the pid convention is not this client's
     /// agent; each install is addressed by the name its own installer generated.
     private var rzService: String?
-    /// Whether this client's reply service is registered. A name registers once — a second
-    /// bootstrap_register of it answers BOOTSTRAP_NAME_IN_USE (1101, measured 2026-12-05) — while an
-    /// adopt retry looks the agent up again.
-    private var toolRegistered = false
+    /// The bootstrap namespaces this client's reply service is registered in. A name registers once
+    /// per namespace — a second bootstrap_register of it answers BOOTSTRAP_NAME_IN_USE (1101,
+    /// measured 2026-12-05) — while an adopt retry looks the agent up again, in either namespace.
+    private var registeredIn: Set<mach_port_name_t> = []
     private func connectAgent() -> Bool {
         if agentRemote != 0 { return true }
         guard let serviceName = rzService else { lastOpStage = "no-install"; return false }
@@ -161,6 +161,9 @@ public final class BlobClient: @unchecked Sendable {
         guard task_get_special_port(mach_task_self_, 4, &bs) == KERN_SUCCESS else {
             lastOpStage = "own-bootstrap"; return false
         }
+        // The reference this call took: the process keeps its own (`bootstrap_port`), so the name
+        // stays valid for the look-up and the registration below.
+        defer { mach_port_deallocate(mach_task_self_, bs) }
         var ns = bs
         if Self.lookUp(bs, serviceName, &rz) != 0 {
             ns = targetBs
@@ -168,14 +171,14 @@ public final class BlobClient: @unchecked Sendable {
                 lastOpStage = "rz-not-found"; return false
             }
         }
-        if !toolRegistered {
+        if !registeredIn.contains(ns) {
             let regKr = toolService.withCString({ Self.register(ns, $0, toolRcv) })
             guard regKr == 0 else {
                 mach_port_deallocate(mach_task_self_, rz)
                 lastOpStage = "register-kr=\(regKr)"
                 return false
             }
-            toolRegistered = true
+            registeredIn.insert(ns)
         }
         agentRemote = rz
         rzSend = rz
@@ -335,7 +338,18 @@ public final class BlobClient: @unchecked Sendable {
                 let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                 if silence.step(lateAnswer: false, isRestore: false, wid: 0, now: now) == .probe {
                     silence.probed(at: now)
-                    if connectAgent() { _ = sendHello(timeout: 0) }
+                    let connected = connectAgent()
+                    let gone = connected ? sendHello(timeout: 0) == MACH_SEND_INVALID_DEST
+                                         : lastOpStage == "rz-not-found"
+                    if gone {
+                        // The name no longer resolves or its port is dead: the silent agent is gone,
+                        // and its silence with it. Absent: the caller installs fresh.
+                        forgetAgent()
+                        silence = Silence()
+                        lastAdoptReason = "absent:silent-probe"
+                        AgentRegistry.remove(pid: pid)
+                        return .absent
+                    }
                 }
                 forgetAgent()
                 lastAdoptReason = "busy:silent"
@@ -516,9 +530,9 @@ public final class BlobClient: @unchecked Sendable {
         var kr: Int32 = MACH_RCV_TIMED_OUT
         let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         while true {
-            let elapsedMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1_000_000
-            guard elapsedMs < 5000 else { break }
-            let slice = mach_msg_timeout_t(min(500, 5000 - elapsedMs))
+            let leftMs = (5_000_000_000 - min(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, 5_000_000_000)) / 1_000_000
+            guard leftMs > 0 else { break }
+            let slice = mach_msg_timeout_t(min(500, leftMs))
             buf = [UInt8](repeating: 0, count: 128)
             kr = buf.withUnsafeMutableBytes { b in
                 mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
