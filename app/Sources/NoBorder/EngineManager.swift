@@ -36,13 +36,16 @@ final class EngineManager: ObservableObject {
     @Published private(set) var status: EngineStatus = .off
     @Published private(set) var enabled: Bool
     @Published private(set) var hideButtons: Bool
+    /// The menu's "Debug logging": every entry into an app, every agent op, every cycle's reason.
+    @Published private(set) var debugLogging: Bool
 
     /// Shared with the scan loop, which reads it on its own queue every cycle.
     private let buttonSetting: ButtonSetting
     private var loop: ScanLoop?
     /// The focus-change listener, alive while the loop is.
     private var activation: NSObjectProtocol?
-    private var log: FileHandle? = LogFile.open()
+    /// Written from any thread, as lines are said: see `LogFile`.
+    private let log = LogFile()
 
     /// The only way `status` is set. The loop reports the number of windows it has changed on every
     /// cycle — four a second — and a report that repeats the last one is not news: telling SwiftUI
@@ -68,6 +71,11 @@ final class EngineManager: ObservableObject {
         let buttons = UserDefaults.standard.bool(forKey: "hideButtons")
         hideButtons = buttons
         buttonSetting = ButtonSetting(on: buttons)
+        debugLogging = UserDefaults.standard.bool(forKey: "debugLogging")
+        Diagnostics.isDebugOn = debugLogging
+        // The native engine's own lines (warnings; debug lines while debug logging is on) land in
+        // the same file.
+        Diagnostics.route(to: fileLog)
         // A Dock quit, a Cmd-Q, a "Quit" from anywhere: the loop stops before the process goes,
         // and that stop puts every window the agent changed back and removes the agents.
         NotificationCenter.default.addObserver(
@@ -100,6 +108,15 @@ final class EngineManager: ObservableObject {
         UserDefaults.standard.set(on, forKey: "hideButtons")
     }
 
+    /// Debug logging takes effect on the next line; the switch itself is a line, so the log says
+    /// where the debug lines start and stop.
+    func setDebugLogging(_ on: Bool) {
+        debugLogging = on
+        UserDefaults.standard.set(on, forKey: "debugLogging")
+        Diagnostics.isDebugOn = on
+        write("debug logging \(on ? "on" : "off")")
+    }
+
     /// Quit: stop the loop (which restores the changed windows and removes the agents), then leave.
     func quit() {
         stop()
@@ -113,18 +130,22 @@ final class EngineManager: ObservableObject {
         // The resident-agent engine: changes are messages to the agent;
         // key reads ride the shipped floored path. The loop's log closure is the one path
         // lines take to the file, and the engine's refusals speak through it too.
-        let engineLog: (String) -> Void = { [weak self] line in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.write(line) } }
-        }
-        let engine = AgentEngine(log: engineLog)
+        let engineLog = fileLog
+        // The engine reports every refusal on every scan; the loop's `engineLog()` says each one
+        // once (per process, or per set of deferred windows). The engine is built before the
+        // loop, so its lines go through `deduped`, pointed at the loop once it exists.
+        var deduped: (String) -> Void = { _ in }
+        let engine = AgentEngine(log: { deduped($0) })
         let newLoop = ScanLoop(scan: { WindowScan.scan() },
                                tracker: WindowTracker(),
                                engine: engine,
                                buttonsHidden: { [buttonSetting] in buttonSetting.isOn },
                                log: engineLog,
+                               debug: { Diagnostics.debug($0) },
                                status: { [weak self] changed in
                                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.changed(changed) } }
                                })
+        deduped = newLoop.engineLog()
         write(Self.modeLine)
         loop = newLoop
         newLoop.start()
@@ -162,8 +183,13 @@ final class EngineManager: ObservableObject {
         reported.report(.running(windows: windows))
     }
 
+    /// Lines straight to the file, from any thread: a quit's restore and removal lines are said on
+    /// the loop's queue while the main thread waits for them, and must land before the process goes.
+    private var fileLog: (String) -> Void {
+        { [log] line in log?.write(line) }
+    }
+
     private func write(_ line: String) {
-        guard let log else { return }
-        if !LogFile.write(log, line) { self.log = nil }
+        log?.write(line)
     }
 }

@@ -77,7 +77,10 @@ Turning it off, quitting, or the app being terminated restores the windows NoBor
 window whose app is busy at that moment is left as it is and asked about again while NoBorder is
 running.
 
-Logs: `~/Library/Logs/macos-no-window-border.log`.
+Logs: `~/Library/Logs/macos-no-window-border.log`. A new file starts each day and past 5 MiB; older
+ones are kept as `macos-no-window-border.<start time>.log.gz` (read them with `zgrep`/`zcat`) for
+30 days. **Debug logging** in the menu adds a line for every entry into an app, every window
+change and why it was asked for; leave it off unless you are chasing an issue.
 
 <details>
 <summary>Upgrading from v1.1</summary>

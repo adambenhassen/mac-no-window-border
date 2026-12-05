@@ -139,11 +139,31 @@ public final class RemoteExecutor {
     public func run(_ script: RemoteScript, on main: MainThread, addresses: AddressTable,
                    stopLimit: TimeInterval = 0.2, enterLimit: TimeInterval = 0.25)
                    -> (result: RunResult, stopNanoseconds: Int) {
+        let began = DispatchTime.now().uptimeNanoseconds
+        let outcome = enter(script, on: main, addresses: addresses, stopLimit: stopLimit, enterLimit: enterLimit)
+        Diagnostics.debug("entry \(task.pid) \(Self.purpose(of: script)): \(outcome.result), app stopped "
+                          + "\(outcome.stopNanoseconds / 1000) µs, \(elapsedSince(began) / 1_000_000) ms in all")
+        return outcome
+    }
+
+    /// What an entry is for, in the debug line.
+    private static func purpose(of script: RemoteScript) -> String {
+        if script.blobEntry != nil { return "agent-install" }
+        if script.blobRemove != nil { return "agent-remove" }
+        if script.keyStateRead { return "key-read" }
+        if script.appKitProbe { return "appkit-probe" }
+        return "change"
+    }
+
+    /// `run`, without its debug line.
+    private func enter(_ script: RemoteScript, on main: MainThread, addresses: AddressTable,
+                       stopLimit: TimeInterval, enterLimit: TimeInterval)
+                       -> (result: RunResult, stopNanoseconds: Int) {
         guard !quarantined else { return (.notParked, 0) }
         reapPending()
         if pending.count >= Self.pendingLimit {
             quarantined = true
-            NSLog("noborder: \(task.pid) parked after a stalled entry")
+            Diagnostics.say("noborder: \(task.pid) parked after a stalled entry")
             return (.notParked, 0)
         }
         guard let first = main.state() else { return (.failed("could not read the thread state"), 0) }
@@ -261,7 +281,7 @@ public final class RemoteExecutor {
             retireScratch()
             if pending.count >= Self.pendingLimit {
                 quarantined = true
-                NSLog("noborder: \(task.pid) parked after a stalled entry")
+                Diagnostics.say("noborder: \(task.pid) parked after a stalled entry")
             }
         }
         lastResultWord = result == .ok ? readResultWord() : nil

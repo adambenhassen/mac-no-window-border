@@ -14,5 +14,6 @@ let package = Package(
         .executableTarget(name: "NoBorder", dependencies: ["NoBorderEngine", "NoBorderLogic", "NoBorderNative"]),
         .testTarget(name: "NoBorderNativeTests", dependencies: ["NoBorderNative"]),
         .testTarget(name: "NoBorderLogicTests", dependencies: ["NoBorderLogic"]),
+        .testTarget(name: "NoBorderAppTests", dependencies: ["NoBorder"]),
     ]
 )

@@ -125,8 +125,14 @@ app_mode() {
     windowShot $out/app-pre.png
 
     app=""
-    applog() {  # only the lines this run wrote
-        tail -c +$(( appStart + 1 )) $logfile
+    applog() {  # only the lines this run wrote; a finished log is renamed by its start and gzipped (LogFile)
+        if [[ $(stat -f %i $logfile 2>/dev/null) != $appInode ]]; then
+            local finished=( ${logfile:r}.2*.log(|.gz)(Nom[1]) )
+            [[ -n ${finished[1]} ]] && gzip -dcf ${finished[1]} | tail -c +$(( appStart + 1 ))
+            cat $logfile 2>/dev/null
+        else
+            tail -c +$(( appStart + 1 )) $logfile
+        fi
     }
     await() {  # await <pattern>: wait for a line in the app's log, up to 40 s
         local deadline=$((SECONDS + ${2:-40}))
@@ -140,6 +146,7 @@ app_mode() {
         typeset label=$1
         shift
         appStart=$(wc -c < $logfile)
+        appInode=$(stat -f %i $logfile)
         $binary "$@" > $out/$label.log 2>&1 & app=$!
         echo "note app started for $label (pid $app): $*"
     }

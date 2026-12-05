@@ -33,6 +33,7 @@ struct NoBorderApp: App {
             Toggle("Enabled", isOn: Binding(get: { engines.enabled }, set: { engines.setEnabled($0) }))
             Toggle("Hide window buttons", isOn: Binding(get: { engines.hideButtons }, set: { engines.setHideButtons($0) }))
             Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
+            Toggle("Debug logging", isOn: Binding(get: { engines.debugLogging }, set: { engines.setDebugLogging($0) }))
             if let loginError {
                 Text(loginError)
             }

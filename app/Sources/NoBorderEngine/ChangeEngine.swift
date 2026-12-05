@@ -43,4 +43,12 @@ public protocol ChangeEngine: AnyObject {
 
     /// Release everything held on other processes: their task ports, their scratch memory.
     func shutdown()
+
+    /// One line about what the engine holds on other processes (agents installed, pending), for
+    /// the loop's heartbeat. Empty when there is nothing to say.
+    var summary: String { get }
+}
+
+extension ChangeEngine {
+    public var summary: String { "" }
 }

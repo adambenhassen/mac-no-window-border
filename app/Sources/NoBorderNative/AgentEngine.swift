@@ -77,12 +77,14 @@ public final class AgentEngine: ChangeEngine {
         guard let holder = holderFor(pid) else { return windows }
         var again = [UInt32]()
         for wid in windows {
+            let began = Self.now()
             let status = holder.client.op(apply: true, wid: wid, buttons: buttonsHidden ? 7 : 0)
             // The agent's op-table rows say nothing arrived; the client knows what came back.
             // Every kind is named once per (pid, kind): `nil` carries the client's stage, the
             // rest are the agent's own answers.
             let kind = status.map { String(describing: $0) }
                 ?? "nil(\(holder.client.lastOpStage ?? "?"))"
+            Diagnostics.debug("op apply \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
             if saidOp.insert("\(pid) \(kind)").inserted {
                 log("op result \(pid) \(wid) \(kind)")
             }
@@ -111,9 +113,11 @@ public final class AgentEngine: ChangeEngine {
         guard let holder = holderFor(pid) else { return windows }
         var again = [UInt32]()
         for wid in windows {
+            let began = Self.now()
             let status = holder.client.op(apply: false, wid: wid)
             let kind = status.map { String(describing: $0) }
                 ?? "nil(\(holder.client.lastOpStage ?? "?"))"
+            Diagnostics.debug("op restore \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
             if saidOp.insert("r \(pid) \(kind)").inserted {
                 log("restore result \(pid) \(wid) \(kind)")
             }
@@ -139,14 +143,40 @@ public final class AgentEngine: ChangeEngine {
     /// by the caller (the quit path restores) before this runs.
     public func shutdown() {
         lock.lock()
-        let all = Array(holders.values)
+        let all = holders
         holders.removeAll()
         lock.unlock()
-        for holder in all {
+        for (pid, holder) in all.sorted(by: { $0.key < $1.key }) {
             if let base = holder.base {
+                let began = Self.now()
                 holder.client.removeAgent(base: base)
+                let took = Self.milliseconds(since: began)
+                log(holder.client.lastRemoveFailure.map { "agent not removed \(pid): \($0) (\(took) ms)" }
+                    ?? "agent removed \(pid) in \(took) ms")
             }
         }
+    }
+
+    /// Agents in live processes: installed, waiting on a queued install, refused. Liveness is
+    /// `kill(pid, 0)`: `procStart` cannot say (its sysctl answers ENOMEM, measured 2026-12-05).
+    public var summary: String {
+        lock.lock()
+        let all = holders
+        lock.unlock()
+        var installed = 0, pending = 0, refused = 0
+        for (pid, holder) in all where kill(pid, 0) == 0 {
+            if holder.base != nil { installed += 1 } else if holder.client.isPendingInstall { pending += 1 } else { refused += 1 }
+        }
+        return "agents: \(installed) installed, \(pending) pending, \(refused) refused"
+    }
+
+    private static func milliseconds(since began: TimeInterval) -> String {
+        String(format: "%.1f", (now() - began) * 1000)
+    }
+
+    /// The lifecycle line for an agent this engine now drives.
+    private func sayLive(_ pid: pid_t, _ client: BlobClient, base: UInt64, took: String) {
+        log("agent \(client.adopted ? "adopted" : "installed") \(pid) at 0x\(String(base, radix: 16)) in \(took) ms")
     }
 
     /// One client per pid; the agent installs on first use (a target that refuses the
@@ -176,9 +206,13 @@ public final class AgentEngine: ChangeEngine {
             // attempt. (A busy app that parks also drains, so the poll usually adopts within seconds.)
             if !reused && holder.client.isPendingInstall {
                 lock.unlock()
+                let began = Self.now()
                 holder.base = holder.client.ensureAgent()
-                if holder.base == nil && !holder.client.isPendingInstall {
+                if let base = holder.base {
+                    sayLive(pid, holder.client, base: base, took: Self.milliseconds(since: began))
+                } else if !holder.client.isPendingInstall {
                     holder.failedInstallAt = Self.now()
+                    log("engine refused \(pid): agent install refused: \(holder.client.lastInstallFailure ?? "no report")")
                 }
                 return holder
             }
@@ -203,10 +237,13 @@ public final class AgentEngine: ChangeEngine {
         // main queue drains the dispatched entry in bursts, and the first attempt for a
         // fresh process should never hold the serial scan loop for eight seconds.
         let attempt = installAttempts[pid] ?? 0
+        let began = Self.now()
         holder.base = client.ensureAgent(stopLimit: attempt == 0 ? 2.0 : 8.0)
         if holder.base == nil && client.isPendingInstall {
             // Not a refusal: a timed-out install or an adopt of a busy resident agent is still in
             // flight. The pending-poll branch above keeps this client and retries; no refusal, no ramp.
+            log("agent install pending \(pid): \(client.lastInstallFailure ?? "pending") after "
+                + "\(Self.milliseconds(since: began)) ms")
         } else if holder.base == nil {
             installAttempts[pid] = attempt + 1
             holder.failedInstallAt = Self.now()
@@ -214,8 +251,9 @@ public final class AgentEngine: ChangeEngine {
             log("engine refused \(pid): agent install refused: \(client.lastInstallFailure ?? "no report")"
                 + (client.lastInstallErr.map { " err=\($0)" } ?? "")
                 + (holder.permanentlyRefused ? " (sandboxed: not retried)" : ""))
-        } else {
+        } else if let base = holder.base {
             installAttempts.removeValue(forKey: pid)
+            sayLive(pid, client, base: base, took: Self.milliseconds(since: began))
         }
         lock.lock()
         holders[pid] = holder

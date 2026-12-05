@@ -347,7 +347,7 @@ final class FaultGuard {
         }
         // A reply the kernel will not take leaves the faulting thread stopped in the kernel, so a
         // failure here is worth a line even though nothing else in the run says anything broke.
-        if kr != KERN_SUCCESS { NSLog("noborder: could not answer the target's fault (kr=\(kr))") }
+        if kr != KERN_SUCCESS { Diagnostics.say("noborder: could not answer the target's fault (kr=\(kr))") }
     }
 
     /// Both ports in the message are send rights the kernel gave us.

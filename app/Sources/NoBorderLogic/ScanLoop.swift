@@ -38,14 +38,25 @@ public final class ScanLoop {
     private let engine: ChangeEngine
     private let buttonsHidden: ButtonsSetting
     private let emit: Log
+    /// Lines for the app's debug logging: why each cycle asked for what it asked, and what the key
+    /// reads answered. The closure decides whether they are written.
+    private let debug: Log
     private let status: Status
 
     private let queue = DispatchQueue(label: "com.noborder.scanloop")
     private var timer: DispatchSourceTimer?
     /// A loop is live until it is stopped: `stop()` is the end, and after it no cycle runs.
     private var stopped = false
-    /// Refusals already said, keyed by what they are about. See `engineLog`.
-    private var said: Set<String> = []
+    /// Refusals already said, per process (its pid as the line spells it), keyed by what they are
+    /// about. See `engineLog`. A process's entries go when it recovers (`noteOutcome`).
+    private var said: [String: Set<String>] = [:]
+    /// The processes a refusal line named during the engine call in flight. See `noteOutcome`.
+    private var refusedNow: Set<String> = []
+    /// What the cycles did since the last heartbeat line. See `heartbeat`.
+    private struct Beat { var applied = 0, restored = 0, deferred = 0, leftAlone = 0 }
+    private var beat = Beat()
+    private var lastBeat: TimeInterval?
+    private let heartbeatInterval: TimeInterval
     /// When each app was last asked for its key windows, and the floor on that ask. See `cycle`.
     private var lastKeyRead: [pid_t: TimeInterval] = [:]
     private let keyReadInterval: TimeInterval
@@ -75,17 +86,21 @@ public final class ScanLoop {
                 buttonsHidden: @escaping ButtonsSetting = { false },
                 keyReadInterval: TimeInterval = 2.0,
                 reassertInterval: TimeInterval = 2.0,
+                heartbeatInterval: TimeInterval = 600,
                 log: @escaping Log,
+                debug: @escaping Log = { _ in },
                 status: @escaping Status = { _ in }) {
         self.interval = interval
         self.keyReadInterval = keyReadInterval
         self.reassertInterval = reassertInterval
+        self.heartbeatInterval = heartbeatInterval
         self.now = now
         self.scan = scan
         self.tracker = tracker
         self.engine = engine
         self.buttonsHidden = buttonsHidden
         self.emit = log
+        self.debug = debug
         self.status = status
     }
 
@@ -162,17 +177,45 @@ public final class ScanLoop {
     /// refused four times a second forever; the first of those is the news. `not-parked` is not a
     /// broken app, it is an app that is busy, so it is said once per set of windows deferred, and
     /// again when that set changes. A change that happened is always said: it is what the user asked
-    /// this app to do.
+    /// this app to do. Once a process works again, its refusals are news again: an issue that comes
+    /// back hours later is logged when it does.
     public func engineLog() -> Log {
         { [weak self] line in self?.say(line) }
     }
 
     private func say(_ line: String) {
-        if let key = refusalKey(for: line) {
-            guard !said.contains(key) else { return }
-            said.insert(key)
+        if let refusal = refusalKey(for: line) {
+            refusedNow.insert(refusal.pid)
+            guard said[refusal.pid, default: []].insert(refusal.key).inserted else { return }
         }
         emit(line)
+    }
+
+    /// After one engine call for `pid`: count it for the heartbeat, and when the call deferred
+    /// nothing and refused nothing, the process works again and its refusals are forgotten. A
+    /// refusal that hands no window back (no AppKit) still names the process, so it stays said.
+    private func noteOutcome(_ pid: pid_t, asked: Int, deferred: Int, restoring: Bool) {
+        if restoring { beat.restored += asked - deferred } else { beat.applied += asked - deferred }
+        beat.deferred += deferred
+        if deferred == 0 && !refusedNow.contains(String(pid)) { said[String(pid)] = nil }
+    }
+
+    /// One line every `heartbeatInterval`: the loop is alive, and what it did since the last one.
+    private func heartbeat(at time: TimeInterval) {
+        guard let last = lastBeat else { lastBeat = time; return }
+        guard time - last >= heartbeatInterval else { return }
+        let summary = engine.summary
+        emit("heartbeat: \(tracker.appliedCount) windows changed; since last: \(beat.applied) applied, "
+             + "\(beat.restored) restored, \(beat.deferred) deferred, \(beat.leftAlone) left alone"
+             + (summary.isEmpty ? "" : "; " + summary))
+        beat = Beat()
+        lastBeat = time
+    }
+
+    private static func batch(_ windows: [pid_t: [UInt32]]) -> String {
+        windows.sorted { $0.key < $1.key }
+            .map { "\($0.key) [" + $0.value.map(String.init).joined(separator: " ") + "]" }
+            .joined(separator: " ")
     }
 
     private func cycle(isUserKick: Bool = false) {
@@ -198,7 +241,11 @@ public final class ScanLoop {
             for (pid, wids) in tracker.appliedWindows(in: windows).sorted(by: { $0.key < $1.key }) {
                 if let last = lastKeyRead[pid], at - last < keyReadInterval { continue }
                 lastKeyRead[pid] = at
-                keyStates.merge(engine.keyWindows(pid: pid, windows: wids)) { _, new in new }
+                let states = engine.keyWindows(pid: pid, windows: wids)
+                debug("key read \(pid): " + wids.map { wid in
+                    "\(wid)=" + (states[wid].map { $0 ? "key" : "not-key" } ?? "no-answer")
+                }.joined(separator: " "))
+                keyStates.merge(states) { _, new in new }
             }
         }
         // A kick re-asserts applied windows: `transitionsAreUser` makes the tracker serve them
@@ -207,32 +254,45 @@ public final class ScanLoop {
         let decision = tracker.update(windows: windows, at: at, buttonsHidden: hidden,
                                       keyStates: keyStates, transitionsAreUser: isUserKick,
                                       reassert: doReassert)
+        if !decision.restore.isEmpty || !decision.apply.isEmpty {
+            let reason = isUserKick ? "focus" : doReassert ? "reassert" : "scan"
+            let asks = [("restore", decision.restore), ("apply", decision.apply)]
+                .filter { !$0.1.isEmpty }
+                .map { "\($0.0) \(Self.batch($0.1))" }
+            debug("cycle \(reason): " + asks.joined(separator: "; "))
+        }
         // Restores before applies: a window the user un-maximized is theirs to have back, and a
         // process that goes busy in the middle then only has the apply deferred.
         for (pid, wids) in decision.restore.sorted(by: { $0.key < $1.key }) {
+            refusedNow.removeAll()
             let deferred = engine.restore(pid: pid, windows: wids)
             if !deferred.isEmpty { tracker.undoRestore(deferred, of: pid, buttonsHidden: hidden) }
+            noteOutcome(pid, asked: wids.count, deferred: deferred.count, restoring: true)
         }
         for (pid, wids) in decision.apply.sorted(by: { $0.key < $1.key }) {
+            refusedNow.removeAll()
             let deferred = engine.apply(pid: pid, windows: wids, buttonsHidden: hidden)
             if !deferred.isEmpty { tracker.undoApply(deferred) }
+            noteOutcome(pid, asked: wids.count, deferred: deferred.count, restoring: false)
         }
         // A window that just ran out of its undo budget is named once: it is a line the user
         // should see, and a window crosses that line exactly once per stay.
         for (pid, wids) in decision.gaveUp.sorted(by: { $0.key < $1.key }) {
             let batch = wids.map(String.init).joined(separator: " ")
             emit("left alone (kept undoing) \(pid) \(batch)")
+            beat.leftAlone += wids.count
         }
         status(tracker.appliedCount)
+        heartbeat(at: at)
     }
 
-    /// The key of a refusal: what it is about. `nil` for a line that is not a refusal.
-    private func refusalKey(for line: String) -> String? {
+    /// The key of a refusal: the process and what it is about. `nil` for a line that is not a refusal.
+    private func refusalKey(for line: String) -> (pid: String, key: String)? {
         for prefix in Self.perBatch where line.hasPrefix(prefix) {
             // "<verb> <pid> <wid> <wid>": the process and the set of windows it deferred.
             let parts = line.dropFirst(prefix.count).split(separator: " ").map(String.init)
             guard let pid = parts.first else { continue }
-            return "\(prefix) \(pid) \(parts.dropFirst().sorted().joined(separator: " "))"
+            return (pid, "\(prefix) \(parts.dropFirst().sorted().joined(separator: " "))")
         }
         for prefix in Self.perProcess where line.hasPrefix(prefix) {
             // "<verb> <pid> <wid>…: <reason>": the process and the reason. A new reason is news.
@@ -240,7 +300,7 @@ public final class ScanLoop {
             let head = rest.components(separatedBy: ":").first ?? rest
             let reason = rest.components(separatedBy: ":").dropFirst().joined(separator: ":")
             let pid = head.split(separator: " ").compactMap { Int($0) }.first.map(String.init) ?? "?"
-            return "\(prefix) \(pid) \(reason)"
+            return (pid, "\(prefix) \(reason)")
         }
         return nil
     }

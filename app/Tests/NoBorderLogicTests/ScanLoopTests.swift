@@ -43,6 +43,11 @@ final class ScanLoopTests: XCTestCase {
         var keyStates: [UInt32: Bool] = [:]
         /// Makes a call take this long, to see whether cycles overlap.
         var slow: TimeInterval = 0
+        /// A refusal line said on every change call, as a real engine says one on every scan.
+        var refusal: String?
+        /// What the engine says about what it holds, for the heartbeat.
+        var summaryLine = ""
+        var summary: String { summaryLine }
         private(set) var maxConcurrent = 0
         private var running = 0
         private let lock = NSLock()
@@ -71,7 +76,7 @@ final class ScanLoopTests: XCTestCase {
             enter()
             calls.append(Call(pid: pid, windows: windows, restoring: restoring, buttonsHidden: buttonsHidden))
             let batch = windows.map(String.init).joined(separator: " ")
-            log(restoring ? "restoring \(batch)" : "applying \(batch)")
+            if let refusal { log(refusal) } else { log(restoring ? "restoring \(batch)" : "applying \(batch)") }
             if slow > 0 { Thread.sleep(forTimeInterval: slow) }
             leave()
             return windows.filter { deferred.contains($0) }
@@ -100,6 +105,7 @@ final class ScanLoopTests: XCTestCase {
     private var forward: LogForward!
     private var engine: FakeEngine!
     private var logs: [String] = []
+    private var debugs: [String] = []
     private var statuses: [Int] = []
     private var loop: ScanLoop!
     /// The app's "hide window buttons" option, as the loop sees it.
@@ -114,7 +120,8 @@ final class ScanLoopTests: XCTestCase {
     /// set a small one of their own.
     private func makeLoop(interval: TimeInterval = 0.25, realClock: Bool = false,
                           keyReadInterval: TimeInterval = 0,
-                          reassertInterval: TimeInterval = 1_000_000) {
+                          reassertInterval: TimeInterval = 1_000_000,
+                          heartbeatInterval: TimeInterval = 1_000_000) {
         clock = FakeClock()
         scan = FakeScan()
         forward = LogForward()
@@ -128,7 +135,9 @@ final class ScanLoopTests: XCTestCase {
                        buttonsHidden: { [weak self] in self?.hideButtons ?? false },
                        keyReadInterval: keyReadInterval,
                        reassertInterval: reassertInterval,
+                       heartbeatInterval: heartbeatInterval,
                        log: { [weak self] line in self?.logs.append(line) },
+                       debug: { [weak self] line in self?.debugs.append(line) },
                        status: { [weak self] n in self?.statuses.append(n) })
         forward.next = loop.engineLog()
     }
@@ -445,6 +454,67 @@ final class ScanLoopTests: XCTestCase {
         for _ in 1...8 { forward.say("skipped (not parked) 500 1") }   // busy app: normal, and boring
         forward.say("skipped (not parked) 500 1 2")                    // another window joined: news
         XCTAssertEqual(logs, ["skipped (not parked) 500 1", "skipped (not parked) 500 1 2"])
+    }
+
+    /// An issue that comes and goes: once the process works again, its refusals are news again,
+    /// so the log says when the issue came back (2026-12-05: a filter that never forgot hid it).
+    func testARefusalIsSaidAgainAfterTheProcessRecovered() {
+        makeLoop(reassertInterval: 1)
+        scan.windows = [window()]
+        engine.deferred = [1]
+        engine.refusal = "skipped (not parked) 500 1"
+        cycles(from: 0, to: 1.0)                 // busy: deferred on every cycle, said once
+        XCTAssertEqual(logs.filter { $0.hasPrefix("skipped") }.count, 1)
+        engine.deferred = []
+        engine.refusal = nil
+        cycle(at: 1.25)                          // works again
+        XCTAssertEqual(logs.last, "applying 1")
+        engine.deferred = [1]
+        engine.refusal = "skipped (not parked) 500 1"
+        cycles(from: 1.5, to: 3.0)               // the re-assert finds it busy again: news
+        XCTAssertEqual(logs.filter { $0.hasPrefix("skipped") }.count, 2)
+    }
+
+    /// A refusal that hands no window back (a process with no AppKit) is not a recovery.
+    func testARefusalThatDefersNothingIsStillSaidOnce() {
+        makeLoop(reassertInterval: 1)
+        scan.windows = [window()]
+        engine.refusal = "skipped (not AppKit) 500 1"
+        cycles(from: 0, to: 4.0)
+        XCTAssertGreaterThan(engine.calls.count, 2, "the re-assert asks again")
+        XCTAssertEqual(logs, ["skipped (not AppKit) 500 1"])
+    }
+
+    func testAHeartbeatSaysWhatTheLoopDidSinceTheLastOne() {
+        makeLoop(heartbeatInterval: 10)
+        scan.windows = [window(1), window(2)]
+        engine.deferred = [2]
+        engine.summaryLine = "agents: 1 installed, 0 pending, 0 refused"
+        cycle(at: 0)
+        cycle(at: 0.5)                           // 1 applied, 2 deferred
+        engine.deferred = []
+        cycle(at: 9.0)                           // 2 seen again: its settle starts; no heartbeat yet
+        XCTAssertFalse(logs.contains { $0.hasPrefix("heartbeat") })
+        cycle(at: 10.0)                          // 2 applied; ten seconds since the first cycle
+        XCTAssertEqual(logs.filter { $0.hasPrefix("heartbeat") }, [
+            "heartbeat: 2 windows changed; since last: 2 applied, 0 restored, 1 deferred, 0 left alone; "
+                + "agents: 1 installed, 0 pending, 0 refused"])
+        cycle(at: 15.0)
+        XCTAssertEqual(logs.filter { $0.hasPrefix("heartbeat") }.count, 1, "the next is ten seconds on")
+    }
+
+    func testTheDebugLinesSayWhyACycleAskedAndWhatTheReadSaw() {
+        makeLoop(keyReadInterval: 0)
+        scan.windows = [window(1)]
+        cycle(at: 0)
+        cycle(at: 0.5)
+        XCTAssertEqual(debugs, ["cycle scan: apply 500 [1]"])
+        engine.keyStates = [1: true]
+        cycle(at: 0.75)
+        XCTAssertTrue(debugs.contains("key read 500: 1=key"), "\(debugs)")
+        loop.kick()
+        loop.step()                              // the kick's cycle runs first on the serial queue
+        XCTAssertTrue(debugs.contains("cycle focus: apply 500 [1]"), "\(debugs)")
     }
 
     func testAChangeThatHappenedIsAlwaysSaid() {
