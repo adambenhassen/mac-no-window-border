@@ -41,6 +41,8 @@ st=$($probe park $HP); [[ $st == *parked* || $st == *running* ]] || { echo "FAIL
 install $HP | grep -q "result=ok.*ready=1" && echo "PASS install: $(grep -o 'result=[a-z]* ready=[0-9]*' $out/install.out)" \
   || { echo "FAIL install: $(cat $out/install.out)"; fail=1; }
 WID=$(wid_of plain)
+# The agent's bootstrap name is a per-install nonce; the tool looks it up from here.
+export NOBORDER_RZ_NAME=$(grep -oE "serviceName=[^ ]+" $out/install.out | head -1 | cut -d= -f2)
 
 echo "== (2) apply/restore pixel parity =="
 screencapture -x -o -l $WID $out/a.png
@@ -54,6 +56,17 @@ sleep 1
 d2=$(pxverdict $HP $WID a c)
 [[ ${d2:-1} -eq 0 ]] && echo "PASS restore pixel-identical to baseline: rows_with_diff=0" \
   || { echo "FAIL restore pixel-identical: rows_with_diff=$d2"; fail=1; }
+
+echo "== (2b) key read: a message, answered by the agent =="
+# tests/hostapp: SIGCONT activates the app and makes "max" ($WID) key; SIGWINCH deactivates it.
+kill -CONT $HP; sleep 1
+op $HP key $WID 1 | grep -q "status=9 (is-key)" && echo "PASS key read focused -> is-key" \
+  || { echo "FAIL key read focused: $(tail -1 $out/ops.log)"; fail=1; }
+kill -WINCH $HP; sleep 1
+op $HP key $WID 1 | grep -q "status=10 (not-key)" && echo "PASS key read defocused -> not-key" \
+  || { echo "FAIL key read defocused: $(tail -1 $out/ops.log)"; fail=1; }
+op $HP key 999997 1 | grep -q "status=3 (not-found)" && echo "PASS key read bogus wid -> not-found" \
+  || { echo "FAIL key read not-found: $(tail -1 $out/ops.log)"; fail=1; }
 
 echo "== (3) buttons parity with the shipped set =="
 op $HP apply $WID 7 1 | grep -q "status=1 (applied)" && echo "PASS apply buttons=7" || { echo "FAIL apply buttons"; fail=1; }

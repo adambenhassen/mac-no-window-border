@@ -20,7 +20,7 @@
 import Foundation
 import MachO
 
-let usage = "usage: noborder-tool <pid> [count] [forge-...] | <pid> op apply|restore <wid> [buttons] [reps]"
+let usage = "usage: noborder-tool <pid> [count] [forge-...] | <pid> op apply|restore|key <wid> [buttons] [reps]"
 let args = CommandLine.arguments
 let count = args.count > 2 ? max(1, Int(args[2]) ?? 200) : 200
 func fail(_ message: String) -> Never {
@@ -232,12 +232,13 @@ if let opIdx = args.firstIndex(of: "op"), args.count > opIdx + 2 {
     let verb = args[opIdx + 1]
     let wid = UInt64(args[opIdx + 2]) ?? 0
     let isApply = verb == "apply"
-    guard isApply || verb == "restore" else { fail("noborder-tool \(pid) op verb \(verb)") }
+    let isKey = verb == "key"
+    guard isApply || isKey || verb == "restore" else { fail("noborder-tool \(pid) op verb \(verb)") }
     var rest = Array(args.dropFirst(opIdx + 3))
     var buttons: UInt64 = 7
     if isApply, let b = rest.first.flatMap({ UInt64($0) }) { buttons = b; rest = Array(rest.dropFirst()) }
     let reps = rest.first.flatMap({ Int($0) }) ?? 1
-    let mode: UInt32 = isApply ? 3001 : 3002
+    let mode: UInt32 = isApply ? 3001 : isKey ? 3003 : 3002
     forgeMode = true
     pingMode = false
     for r in 1...max(1, reps) {
@@ -246,7 +247,7 @@ if let opIdx = args.firstIndex(of: "op"), args.count > opIdx + 2 {
         let gen = UInt64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         var msg = [UInt8](repeating: 0, count: 64)
         f32(&msg, 0, 19); f32(&msg, 4, 64); f32(&msg, 8, sendRight); f32(&msg, 20, mode)
-        f64(&msg, 24, gen); f64(&msg, 32, wid); f64(&msg, 40, isApply ? 1 : 2)
+        f64(&msg, 24, gen); f64(&msg, 32, wid); f64(&msg, 40, isApply ? 1 : isKey ? 3 : 2)
         f64(&msg, 48, buttons); f64(&msg, 56, helloToken)
         sendBytes = msg
         go.signal(); done.wait()
@@ -269,7 +270,7 @@ if let opIdx = args.firstIndex(of: "op"), args.count > opIdx + 2 {
             got = true
         }
         let names = ["", "applied", "restored", "not-found", "deferred", "superseded",
-                     "unsupported", "table-full", "no-original"]
+                     "unsupported", "table-full", "no-original", "is-key", "not-key"]
         print("noborder-tool \(pid) op \(verb) wid=\(wid) gen=\(gen) ack_gen=\(ackGen) "
               + "status=\(status) (\(status < UInt64(names.count) ? names[Int(status)] : "?"))")
         guard got, ackGen == gen else { fail("noborder-tool \(pid) op \(verb) gen \(gen): ack \(ackGen) got=\(got)") }
