@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import NoBorderNative
+@testable import NoBorderNative
 
 /// Audits the agent blob: every new encoding cross-checked against the system assembler (the
 /// AssemblerCheck convention), and every word of the built code decoded to prove the properties
@@ -674,5 +674,22 @@ final class AgentBlobTests: XCTestCase {
         XCTAssertEqual(BlobClient.Status.isKey.rawValue, AgentBlob.statusIsKey)
         XCTAssertEqual(BlobClient.Status.notKey.rawValue, AgentBlob.statusNotKey)
         XCTAssertEqual(BlobClient.Status.noOriginal.rawValue, AgentBlob.statusNoOriginal)
+    }
+
+    /// A request skips the HELLO only while this client's own session is the agent's: it said
+    /// HELLO, nothing went unanswered since, and the agent's tokenSlot still holds its token
+    /// (another client's HELLO replaces it). 2026-12-05: a HELLO per request made the app's main
+    /// thread wait on launchd for every window change and key read.
+    func testARequestReusesOnlyItsOwnLiveSession() {
+        let ours: UInt64 = 0x0123_4567_89ab_cdef
+        XCTAssertTrue(BlobClient.reusesSession(helloDone: true, agentToken: ours, ours: ours))
+        XCTAssertFalse(BlobClient.reusesSession(helloDone: false, agentToken: ours, ours: ours),
+                       "no HELLO yet, or a request went unanswered since")
+        XCTAssertFalse(BlobClient.reusesSession(helloDone: true, agentToken: ours &+ 1, ours: ours),
+                       "another client said HELLO since")
+        XCTAssertFalse(BlobClient.reusesSession(helloDone: true, agentToken: nil, ours: ours),
+                       "the token is unreadable: the agent or its pages are gone")
+        XCTAssertFalse(BlobClient.reusesSession(helloDone: true, agentToken: 0, ours: ours),
+                       "no session at all")
     }
 }

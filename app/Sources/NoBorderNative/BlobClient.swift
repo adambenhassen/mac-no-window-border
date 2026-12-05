@@ -22,7 +22,25 @@ public final class BlobClient: @unchecked Sendable {
     private let task: TargetTask
     private var rzSend: mach_port_name_t = 0
     private let toolRcv: mach_port_name_t
-    private let helloToken: UInt64 = 0x0123_4567_89ab_cdef &+ UInt64(getpid())
+    /// Per client, not per process: a client must never skip its HELLO on another client's
+    /// session of the same agent (0 stays the planted path's session).
+    private let helloToken = UInt64.random(in: 1...UInt64.max)
+
+    /// This client completed a HELLO and no request has gone unanswered since. With the agent's
+    /// tokenSlot still holding `helloToken`, the session is ours and a request skips the HELLO.
+    private var helloDone = false
+
+    static func reusesSession(helloDone: Bool, agentToken: UInt64?, ours: UInt64) -> Bool {
+        helloDone && agentToken == ours
+    }
+
+    /// Whether the agent's live session is this client's: read through the task port, no stop.
+    private var sessionLive: Bool {
+        let token = agentBase.flatMap {
+            task.readWord(at: $0 &+ UInt64(AgentBlob.pageSize + AgentBlob.tokenSlot))
+        }
+        return Self.reusesSession(helloDone: helloDone, agentToken: token, ours: helloToken)
+    }
 
     // The shape-magic sender: one raw thread created before any target work, sending bytes we
     // build with literal sizes and handing back the kr (the tool's pattern verbatim).
@@ -395,7 +413,11 @@ public final class BlobClient: @unchecked Sendable {
 
     /// Register this session with the agent (HELLO + the COMPLEX handshake).
     public func hello() -> Bool {
-        guard connectAgent() else { return false }
+        helloDone = false
+        guard connectAgent() else {
+            Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
+            return false
+        }
         sendBytes = [UInt8](repeating: 0, count: 96)
         isOp = false
         withUnsafeBytes(of: helloToken) { sendBytes.replaceSubrange(24..<32, with: $0) }
@@ -404,20 +426,32 @@ public final class BlobClient: @unchecked Sendable {
         let nameBytes = Array(toolService.utf8)
         sendBytes.replaceSubrange(32..<(32 + nameBytes.count), with: nameBytes)
         go.signal(); done.wait()
-        guard krOut == KERN_SUCCESS else { lastOpStage = "hello-send=\(krOut)"; return false }
+        guard krOut == KERN_SUCCESS else {
+            lastOpStage = "hello-send=\(krOut)"
+            Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
+            return false
+        }
         var buf = [UInt8](repeating: 0, count: 128)
         let kr = buf.withUnsafeMutableBytes { b in
             mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!,
                      MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, 128, toolRcv, 5000, 0)
         }
-        guard kr == KERN_SUCCESS else { lastOpStage = "handshake-rcv=\(kr)"; return false }
+        guard kr == KERN_SUCCESS else {
+            lastOpStage = "handshake-rcv=\(kr)"
+            Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
+            return false
+        }
         // The COMPLEX handshake (the tool's `ToolHandshake` verbatim): header(24), port
         // descriptor at 24–39 (count, name, pads, disposition, type), token at 40.
         let id = buf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 20, as: Int32.self) }
         let token = buf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
         guard id == 2003 && token == helloToken else {
-            lastOpStage = "handshake-bad id=\(id) token=0x" + String(token, radix: 16); return false
+            lastOpStage = "handshake-bad id=\(id) token=0x" + String(token, radix: 16)
+            Diagnostics.debug("agent hello \(pid) failed: \(lastOpStage ?? "?")")
+            return false
         }
+        helloDone = true
+        Diagnostics.debug("agent hello \(pid): session \(String(helloToken, radix: 16))")
         return true
     }
 
@@ -462,7 +496,9 @@ public final class BlobClient: @unchecked Sendable {
             opReply = toolRcv
             opSession = 0
         } else {
-            guard hello() else { return nil }
+            // The session persists in the agent (tokenSlot, toolPortSlot): say HELLO only when it
+            // is not ours — its HELLO runs bootstrap_look_up on the app's main thread.
+            guard sessionLive || hello() else { return nil }
             opPlanted = false
             opSession = helloToken
         }
@@ -475,7 +511,11 @@ public final class BlobClient: @unchecked Sendable {
         opWid = UInt64(wid)
         opButtons = buttons
         go.signal(); done.wait()
-        guard krOut == KERN_SUCCESS else { lastOpStage = "op-send=\(krOut)"; return nil }
+        guard krOut == KERN_SUCCESS else {
+            helloDone = false
+            lastOpStage = "op-send=\(krOut)"
+            return nil
+        }
         let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         while clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 < 5_000_000_000 {
             var ack = [UInt8](repeating: 0, count: 128)
@@ -490,8 +530,10 @@ public final class BlobClient: @unchecked Sendable {
             guard ackGen == gen else { continue }
             let status = ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
             lastOpStage = nil
-            return Status(rawValue: status)
+            guard let answer = Status(rawValue: status) else { helloDone = false; return nil }
+            return answer
         }
+        helloDone = false
         lastOpStage = "no-ack"
         return nil
     }
