@@ -38,4 +38,19 @@ final class AgentEngineTests: XCTestCase {
         XCTAssertNil(AgentEngine.keyState(.applied))
         XCTAssertNil(AgentEngine.keyState(nil))
     }
+
+    /// The hung-app backoff's log lines: one when a call makes the app silent, one when a late answer
+    /// ends the silence, both (in that order) when a late answer is followed by a new unanswered
+    /// wait in the same call; nothing while it stays either way.
+    func testTheSilenceLinesAreSaidOnTheTransitionsOnly() {
+        let s: UInt64 = 1_000_000_000
+        XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: nil, now: 5 * s, stage: "no-ack", at: 5 * s),
+                       ["agent 42 unanswered: holding requests (no-ack)"])
+        XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: 5 * s, now: nil, stage: nil, at: 17 * s + s / 2),
+                       ["agent 42 answers again after 12.5 s"])
+        XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: 5 * s, now: 30 * s, stage: "no-ack", at: 30 * s),
+                       ["agent 42 answers again after 25.0 s", "agent 42 unanswered: holding requests (no-ack)"])
+        XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: nil, now: nil, stage: nil, at: 5 * s), [])
+        XCTAssertEqual(AgentEngine.silenceLines(pid: 42, was: 5 * s, now: 5 * s, stage: "silent", at: 9 * s), [])
+    }
 }

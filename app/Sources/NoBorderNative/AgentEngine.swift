@@ -64,7 +64,7 @@ public final class AgentEngine: ChangeEngine {
         var again = [UInt32]()
         for wid in windows {
             let began = Self.now()
-            let status = holder.client.op(apply: true, wid: wid, buttons: buttonsHidden ? 7 : 0)
+            let status = asking(pid, holder.client) { holder.client.op(apply: true, wid: wid, buttons: buttonsHidden ? 7 : 0) }
             // The agent's op-table rows say nothing arrived; the client knows what came back.
             // Every kind is named once per (pid, kind): `nil` carries the client's stage, the
             // rest are the agent's own answers.
@@ -101,7 +101,7 @@ public final class AgentEngine: ChangeEngine {
         var again = [UInt32]()
         for wid in windows {
             let began = Self.now()
-            let status = holder.client.op(apply: false, wid: wid)
+            let status = asking(pid, holder.client) { holder.client.op(apply: false, wid: wid) }
             let kind = status.map { String(describing: $0) }
                 ?? "nil(\(holder.client.lastOpStage ?? "?"))"
             Diagnostics.debug("op restore \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
@@ -133,7 +133,7 @@ public final class AgentEngine: ChangeEngine {
         var states: [UInt32: Bool] = [:]
         for wid in windows {
             let began = Self.now()
-            let status = holder.client.keyRead(wid: wid)
+            let status = asking(pid, holder.client) { holder.client.keyRead(wid: wid) }
             let kind = status.map { String(describing: $0) } ?? "nil(\(holder.client.lastOpStage ?? "?"))"
             Diagnostics.debug("op key \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
             // No answer usually means a 5 s wait (a failed HELLO or send returns nil at once): an
@@ -153,6 +153,37 @@ public final class AgentEngine: ChangeEngine {
         }
     }
 
+    /// The hung-app backoff's lines for one call into a client: `was` is the client's `silentSince`
+    /// before the call, `now` after it, `at` the time after it (uptime ns). Empty when the call
+    /// changed nothing.
+    static func silenceLines(pid: pid_t, was: UInt64?, now: UInt64?, stage: String?, at: UInt64) -> [String] {
+        func seconds(_ ns: UInt64) -> String { String(format: "%.1f", Double(ns) / 1_000_000_000) }
+        let unanswered = "agent \(pid) unanswered: holding requests (\(stage ?? "?"))"
+        switch (was, now) {
+        case (nil, .some):
+            return [unanswered]
+        case let (.some(began), nil):
+            return ["agent \(pid) answers again after \(seconds(at &- began)) s"]
+        case let (.some(began), .some(again)) where again != began:
+            // A late answer ended the silence, then the request itself went unanswered (the second
+            // silence's start stands in for the late answer's moment).
+            return ["agent \(pid) answers again after \(seconds(again &- began)) s", unanswered]
+        default:
+            return []
+        }
+    }
+
+    /// One call into a client, with its silence lines said when the call changed the silence.
+    private func asking<T>(_ pid: pid_t, _ client: BlobClient, _ call: () -> T) -> T {
+        let was = client.silentSince
+        let result = call()
+        for line in Self.silenceLines(pid: pid, was: was, now: client.silentSince, stage: client.lastOpStage,
+                                      at: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) {
+            log(line)
+        }
+        return result
+    }
+
     /// Release everything: remove every installed agent (P1d removal: the run loop loses
     /// the source, the pages go). Windows the tracker said were applied should be restored
     /// by the caller (the quit path restores) before this runs.
@@ -163,6 +194,14 @@ public final class AgentEngine: ChangeEngine {
         lock.unlock()
         for (pid, holder) in all.sorted(by: { $0.key < $1.key }) {
             if let base = holder.base {
+                // A silent app (it left a request unanswered) keeps its agent: removal would stop its
+                // main thread, and tearing the agent down would drop the restores Quit and Off just
+                // queued in its port. The agent runs them when the app recovers; the next launch
+                // adopts it.
+                if holder.client.silentSince != nil {
+                    log("agent kept \(pid): unanswered; its queued restores run when it answers")
+                    continue
+                }
                 let began = Self.now()
                 holder.client.removeAgent(base: base)
                 let took = Self.milliseconds(since: began)
@@ -222,7 +261,7 @@ public final class AgentEngine: ChangeEngine {
             if !reused && holder.client.isPendingInstall {
                 lock.unlock()
                 let began = Self.now()
-                holder.base = holder.client.ensureAgent()
+                holder.base = asking(pid, holder.client) { holder.client.ensureAgent() }
                 if let base = holder.base {
                     sayLive(pid, holder.client, base: base, took: Self.milliseconds(since: began))
                 } else if !holder.client.isPendingInstall {
@@ -259,7 +298,7 @@ public final class AgentEngine: ChangeEngine {
         // fresh process should never hold the serial scan loop for eight seconds.
         let attempt = installAttempts[pid] ?? 0
         let began = Self.now()
-        holder.base = client.ensureAgent(stopLimit: attempt == 0 ? 2.0 : 8.0)
+        holder.base = asking(pid, client) { client.ensureAgent(stopLimit: attempt == 0 ? 2.0 : 8.0) }
         if holder.base == nil && client.isPendingInstall {
             // Not a refusal: a timed-out install or an adopt of a busy resident agent is still in
             // flight. The pending-poll branch above keeps this client and retries; no refusal, no ramp.
