@@ -208,6 +208,9 @@ $probe agent-dump $HP $BASED | grep -o "wakeTimer=0x[0-9a-f]*" | head -1 | grep 
   && echo "PASS wake timer released after the drain" || { echo "FAIL wake timer leaked"; fail=1; }
 entry run $HP $WIDD applied | grep -q "result=ok" && echo "PASS scanner confirms applied after the drain" || { echo "FAIL scanner after drain: $(tail -1 $out/entry.out)"; fail=1; }
 op $HP restore $WIDD 1 | grep -q "status=2 (restored)" && echo "PASS restore after the drain" || { echo "FAIL restore after drain"; fail=1; }
+$probe agent-dump $HP $BASED | grep -o "depth=0x[0-9a-f]*" | head -1 | grep -qx "depth=0x0" \
+  && echo "PASS agent depth back to 0 after the drain" \
+  || { echo "FAIL agent depth stuck: $($probe agent-dump $HP $BASED | grep -o 'depth=0x[0-9a-f]*' | head -1)"; fail=1; }
 kill -TERM $HP; sleep 1
 export NOBORDER_RZ_NAME=$RZPL
 HP=$HPPL
@@ -226,6 +229,9 @@ r1=$(regions $HP)
 [[ $r1 -le $((r0 + 2)) ]] && echo "PASS vmmap regions stable across 1000 sends: $r0 -> $r1" \
   || { echo "FAIL vmmap regions grew: $r0 -> $r1"; fail=1; }
 entry run $HP $WID applied | grep -q "result=ok" && echo "PASS scanner runs on the post-stress host" || { echo "FAIL post-stress scanner: $(tail -1 $out/entry.out)"; fail=1; }
+$probe agent-dump $HP $(base_of) | grep -o "depth=0x[0-9a-f]*" | head -1 | grep -qx "depth=0x0" \
+  && echo "PASS agent depth back to 0 after 1000 sends" \
+  || { echo "FAIL agent depth stuck: $($probe agent-dump $HP $(base_of) | grep -o 'depth=0x[0-9a-f]*' | head -1)"; fail=1; }
 
 echo "== (8) ACK to a departed tool =="
 ( $tool $HP op apply $WID 0 1 > $out/depart.out 2>&1 & tp=$!; kill $tp 2>/dev/null; wait $tp 2>/dev/null; true )
