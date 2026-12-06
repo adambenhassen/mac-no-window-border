@@ -350,7 +350,7 @@ final class AgentBlobTests: XCTestCase {
     }
 
     func testTheManifestSaysTheAgentAnswersKeyReads() {
-        XCTAssertEqual(AgentBlob.version, 2)
+        XCTAssertEqual(AgentBlob.version, 3)
     }
 
     /// The whole code page, both functions: stores land on the stack (sp), the state page (x17),
@@ -393,6 +393,10 @@ final class AgentBlobTests: XCTestCase {
         // The platform route: patchCall (main queue) stores on its frame and the state page and
         // loads its function from the state page through x0; the patch entry touches only its
         // frame and the state page (x17, from the adr).
+        // The shadowParameters override (window outline): frame stores; loads from the frame, the
+        // state page (x17), the row cursor (x10) and the style's density slot (x11).
+        audit(built.code[built.outlineImpOff / 4..<built.outlineImpOff / 4 + built.outlineImpWordCount],
+              label: "outlineImp", storeBases: [31], loadBases: [31, 17, 10, 11])
         audit(built.code[built.patchCallOff / 4..<built.patchCallOff / 4 + built.patchCallWordCount],
               label: "patchCall", storeBases: [31, 17], loadBases: [0, 31])
         audit(built.code[built.patchEntryOff / 4..<built.patchEntryOff / 4 + built.patchEntryWordCount],
@@ -805,7 +809,7 @@ final class AgentBlobTests: XCTestCase {
     func testEveryOwnCodePointerHandedOutIsSigned() {
         let built = AgentBlob.build(pid: 1)
         let own = [AgentBlob.cbAddrSlot, AgentBlob.timerCbAddrSlot, AgentBlob.observerCbAddrSlot,
-                   AgentBlob.shadowImpAddrSlot, AgentBlob.patchCallAddrSlot]
+                   AgentBlob.shadowImpAddrSlot, AgentBlob.patchCallAddrSlot, AgentBlob.outlineImpAddrSlot]
         var handedOut = 0
         for (i, word) in built.code.enumerated() {
             for slot in own {
@@ -815,7 +819,7 @@ final class AgentBlobTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(handedOut, 9)
+        XCTAssertEqual(handedOut, 11)
     }
 
     /// The override reaches NSWindow's setHasShadow: through the runtime's signed IMP.
@@ -829,8 +833,8 @@ final class AgentBlobTests: XCTestCase {
     /// IMPs from the runtime are compared and dereferenced only stripped.
     func testRuntimeIMPsAreStrippedBeforeUse() {
         let code = AgentBlob.build(pid: 1).code
-        XCTAssertEqual(code.filter { $0 == Arc64.xpaci(9) }.count, 2)    // observer + teardown curImp/prev
-        XCTAssertEqual(code.filter { $0 == Arc64.xpaci(16) }.count, 1)   // observer's shadowOrig
+        XCTAssertEqual(code.filter { $0 == Arc64.xpaci(9) }.count, 4)    // observer, outline op, both teardowns
+        XCTAssertEqual(code.filter { $0 == Arc64.xpaci(16) }.count, 2)   // shadowOrig, outlineOrig
         XCTAssertTrue(code.contains(Arc64.subImmBytes(dst: 1, src: 9, imm: 8)))   // [curImp-8] from x9
     }
 
@@ -857,5 +861,62 @@ final class AgentBlobTests: XCTestCase {
         XCTAssertTrue(call.contains(Arc64.ldr(dst: 16, base: 0, offset: AgentBlob.patchFnSlot)))
         XCTAssertTrue(call.contains(Arc64.str(src: 16, base: 17, offset: AgentBlob.patchDoneSlot)))
         XCTAssertEqual(call.last, Arc64.ret())
+    }
+
+    func testOutlineSlotsAreFreeDistinctAndInPage() {
+        let starts = [AgentBlob.selShadowParamsSlot, AgentBlob.selSetShadowParamsSlot, AgentBlob.selMutableCopySlot,
+                      AgentBlob.selSetObjectForKeySlot, AgentBlob.selAutoreleaseSlot, AgentBlob.outlineOrigSlot,
+                      AgentBlob.outlineImpAddrSlot, AgentBlob.outlineClassCountSlot, AgentBlob.outlineClassTableSlot,
+                      AgentBlob.outlineTypesSlot, AgentBlob.rimKeySlot, AgentBlob.rimNumberSlot,
+                      AgentBlob.rimDoubleSlot, AgentBlob.cfStringCreateSlot, AgentBlob.cfNumberCreateSlot,
+                      AgentBlob.rimKeyNamesSlot]
+        XCTAssertEqual(starts, starts.sorted())
+        XCTAssertGreaterThanOrEqual(starts.first!, AgentBlob.patchEntryAddrSlot + 8)
+        XCTAssertEqual(AgentBlob.outlineClassTableSlot + 8 * AgentBlob.outlineClassTableCount, AgentBlob.outlineTypesSlot)
+        XCTAssertLessThanOrEqual(AgentBlob.rimKeyNamesSlot + 4 * 48, AgentBlob.pageSize)
+        XCTAssertLessThan(AgentBlob.rimKeyNamesSlot + 4 * 48, 4096, "addImm reaches the names")
+        XCTAssertLessThanOrEqual(AgentBlob.rowOutline + 8, AgentBlob.opEntryBytes)
+    }
+
+    func testOutlineStatePrefill() {
+        let s = AgentBlob.build(pid: 1).state
+        func word(_ at: Int) -> UInt64 { (0..<8).reduce(0) { $0 | UInt64(s[at + $1]) << (8 * $1) } }
+        func cstr(_ at: Int) -> String { String(decoding: s[at...].prefix { $0 != 0 }, as: UTF8.self) }
+        XCTAssertEqual([0, 1, 2].map { Double(bitPattern: word(AgentBlob.rimDoubleSlot + 8 * $0)) }, [0, 0.45, 1.0])
+        XCTAssertEqual((0..<4).map { cstr(AgentBlob.rimKeyNamesSlot + 48 * $0) },
+                       ["com.apple.WindowShadowRimDensityActive", "com.apple.WindowShadowRimDensityInactive",
+                        "com.apple.WindowShadowInnerRimDensityActive", "com.apple.WindowShadowInnerRimDensityInactive"])
+        XCTAssertEqual(cstr(AgentBlob.outlineTypesSlot), "@@:")
+    }
+
+    func testBlraazEncoding() throws {
+        let asm = AssemblerCheck()
+        try XCTSkipUnless(asm.available, "no clang/otool")
+        asm.arch = "arm64e"
+        XCTAssertEqual(try asm.bytes(forHand: ["blraaz x16"]), try asm.bytes(forWords: [Arc64.blraaz(16)]))
+    }
+
+    func testOutlineOpIsDispatched() {
+        let cb = AgentBlob.build(pid: 1).code
+        XCTAssertTrue(cb.contains(Arc64.cmpImm(src: 16, imm: 3004)))
+        XCTAssertTrue(cb.contains(Arc64.movz(dst: 9, value: 4)))
+    }
+
+    func testOutlineImpCallsTheOriginalSignedAndReplacesTheRims() {
+        let b = AgentBlob.build(pid: 1)
+        let imp = Array(b.code[(b.outlineImpOff / 4)..<(b.outlineImpOff / 4 + b.outlineImpWordCount)])
+        XCTAssertTrue(imp.contains(Arc64.blraaz(16)))
+        XCTAssertTrue(imp.contains(Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineOrigSlot)))
+        for i in 0..<4 { XCTAssertTrue(imp.contains(Arc64.ldr(dst: 3, base: 17, offset: AgentBlob.rimKeySlot + 8 * i))) }
+        XCTAssertTrue(imp.contains(Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selAutoreleaseSlot)))
+        XCTAssertEqual(imp.last, Arc64.ret())
+        XCTAssertEqual(b.code[b.outlineImpOff / 4 - 2], UInt32(truncatingIfNeeded: AgentBlob.magic))
+    }
+
+    func testTeardownPutsShadowParametersBack() {
+        let b = AgentBlob.build(pid: 1)
+        let td = Array(b.code[(b.teardownOff / 4)..<(b.teardownOff / 4 + b.teardownWordCount)])
+        XCTAssertTrue(td.contains(Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineClassCountSlot)))
+        XCTAssertTrue(td.contains(Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.outlineOrigSlot)))
     }
 }

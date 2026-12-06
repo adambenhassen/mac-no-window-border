@@ -673,6 +673,20 @@ public final class BlobClient: @unchecked Sendable {
         request(id: apply ? 3001 : 3002, mode: apply ? 1 : 2, wid: wid, buttons: buttons)
     }
 
+    /// The window-outline op (3004): style 0 gives the outline back, 1–3 = none / gray / black.
+    public func outline(wid: UInt32, style: UInt64) -> Status? {
+        request(id: 3004, mode: 4, wid: wid, buttons: style)
+    }
+
+    /// Whether the agent restyles outlines: manifest version 3 or later (an agent adopted from 4.3
+    /// is version 2 and would drop the request).
+    public var outlines: Bool {
+        guard let base = agentBase,
+              let version = task.readWord(at: base &+ UInt64(AgentBlob.pageSize + AgentBlob.versionSlot))
+        else { return false }
+        return version >= AgentBlob.outlineVersion
+    }
+
     /// The window's `isKeyWindow`, asked of the agent: `.isKey`, `.notKey`, `.notFound`, or nil
     /// for no answer. The agent answers in its run loop: no thread entry. Only for an agent that
     /// `readsKeys` — an older one drops the request: the ACK wait runs its full 5 s once, then the client holds requests (`Silence`).

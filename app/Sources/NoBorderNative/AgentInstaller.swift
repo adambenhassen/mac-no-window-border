@@ -108,6 +108,9 @@ public final class AgentInstaller {
         put(AgentBlob.methodSetImpSlot, addresses.methodSetImplementation)
         put(AgentBlob.methodGetImpSlot, addresses.methodGetImplementation)
         put(AgentBlob.cfMachPortCreateWithPortSlot, addresses.cfMachPortCreateWithPort)
+        put(AgentBlob.cfStringCreateSlot, addresses.cfStringCreateWithCString)
+        put(AgentBlob.cfNumberCreateSlot, addresses.cfNumberCreate)
+        put(AgentBlob.outlineImpAddrSlot, base &+ UInt64(blob.outlineImpOff))
         for (index, value) in addresses.table.enumerated() {
             put(AgentBlob.tableSlot + 8 * index, value)
         }
@@ -147,6 +150,7 @@ public final class AgentInstaller {
         var code = blob.code
         let movWords = Arc64.movImm64(dst: 17, value: base &+ UInt64(AgentBlob.pageSize))
         for (i, word) in movWords.enumerated() { code[blob.shadowImpOff / 4 + i] = word }
+        for (i, word) in movWords.enumerated() { code[blob.outlineImpOff / 4 + i] = word }
 
         // The region is writable from `vm_allocate`; write both pages, then split: the code page
         // RX (the all-RX writer's problem — writable state needs its own page, verdict 5), the

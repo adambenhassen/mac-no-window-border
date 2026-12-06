@@ -30,6 +30,12 @@ final class AgentEngineTests: XCTestCase {
         XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: "platform-no-stop", installErr: nil))
     }
 
+    func testOutlineGateAsksAgainUntilTheAgentIsLive() {
+        XCTAssertEqual(AgentEngine.outlineGate(live: false, outlines: false), .askAgain)
+        XCTAssertEqual(AgentEngine.outlineGate(live: true, outlines: false), .unsupported)
+        XCTAssertEqual(AgentEngine.outlineGate(live: true, outlines: true), .send)
+    }
+
     func testMomentaryRefusalsAreRetried() {
         XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: nil, installErr: nil), "no report")
         XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: nil, installErr: 0), "no blob error")

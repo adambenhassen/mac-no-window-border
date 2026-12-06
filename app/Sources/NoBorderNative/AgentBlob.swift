@@ -54,6 +54,9 @@ public struct AgentAddresses: Equatable {
     public var methodGetImplementation: UInt64
     /// Sandbox rendezvous: wraps a controller-planted receive right (out of `table`).
     public var cfMachPortCreateWithPort: UInt64
+    /// Window outline: the entry makes the rim keys and densities with these (out of `table`).
+    public var cfStringCreateWithCString: UInt64
+    public var cfNumberCreate: UInt64
 
     public init(cfmachPortCreate: UInt64, cfmachPortGetPort: UInt64, createRunLoopSource: UInt64,
                 runLoopGetMain: UInt64, runLoopAddSource: UInt64, machMsg: UInt64,
@@ -67,7 +70,8 @@ public struct AgentAddresses: Equatable {
                 cfRunLoopAddObserver: UInt64, cfRunLoopObserverInvalidate: UInt64,
                 classAddMethod: UInt64, classGetMethodImplementation: UInt64,
                 classGetInstanceMethod: UInt64, methodSetImplementation: UInt64,
-                methodGetImplementation: UInt64, cfMachPortCreateWithPort: UInt64) {
+                methodGetImplementation: UInt64, cfMachPortCreateWithPort: UInt64,
+                cfStringCreateWithCString: UInt64, cfNumberCreate: UInt64) {
         self.cfmachPortCreate = cfmachPortCreate
         self.cfmachPortGetPort = cfmachPortGetPort
         self.createRunLoopSource = createRunLoopSource
@@ -99,6 +103,8 @@ public struct AgentAddresses: Equatable {
         self.methodSetImplementation = methodSetImplementation
         self.methodGetImplementation = methodGetImplementation
         self.cfMachPortCreateWithPort = cfMachPortCreateWithPort
+        self.cfStringCreateWithCString = cfStringCreateWithCString
+        self.cfNumberCreate = cfNumberCreate
     }
 
     /// All of them, from this process. nil for the first one that does not resolve.
@@ -138,7 +144,9 @@ public struct AgentAddresses: Equatable {
               let classGetInstanceMethod = address("class_getInstanceMethod"),
               let methodSetImplementation = address("method_setImplementation"),
               let methodGetImplementation = address("method_getImplementation"),
-              let cfMachPortCreateWithPort = address("CFMachPortCreateWithPort") else { return nil }
+              let cfMachPortCreateWithPort = address("CFMachPortCreateWithPort"),
+              let cfStringCreateWithCString = address("CFStringCreateWithCString"),
+              let cfNumberCreate = address("CFNumberCreate") else { return nil }
         return AgentAddresses(cfmachPortCreate: cfmachPortCreate, cfmachPortGetPort: cfmachPortGetPort,
                               createRunLoopSource: createRunLoopSource, runLoopGetMain: runLoopGetMain,
                               runLoopAddSource: runLoopAddSource, machMsg: machMsg,
@@ -160,7 +168,9 @@ public struct AgentAddresses: Equatable {
                               classGetInstanceMethod: classGetInstanceMethod,
                               methodSetImplementation: methodSetImplementation,
                               methodGetImplementation: methodGetImplementation,
-                              cfMachPortCreateWithPort: cfMachPortCreateWithPort)
+                              cfMachPortCreateWithPort: cfMachPortCreateWithPort,
+                              cfStringCreateWithCString: cfStringCreateWithCString,
+                              cfNumberCreate: cfNumberCreate)
     }
 
     /// The table as it goes into the state page, in the slot order the blob reads it.
@@ -209,9 +219,10 @@ public enum AgentBlob {
     // The manifest, at the top of the state page.
     /// "NOBAGENT" as the first eight bytes of the state page, little-endian.
     public static let magic: UInt64 = 0x544E_4547_4142_4F4E
-    public static let version: UInt64 = 2   // 2: answers the key read (msgh_id 3003)
+    public static let version: UInt64 = 3   // 3: restyles outlines (msgh_id 3004); 2: answers the key read (3003)
     /// The first manifest version that answers the key read (msgh_id 3003).
     public static let keyReadVersion: UInt64 = 2
+    public static let outlineVersion: UInt64 = 3
     public static let magicSlot = 0
     public static let versionSlot = 8
     public static let codeLenSlot = 16
@@ -302,6 +313,7 @@ public enum AgentBlob {
     public static let rowOrigDecoration = 104
     /// The app's own latest setHasShadow: request while the row was applied (recorded by the override
     /// at depth 0): 0 = none, else request + 1. Restore prefers it over the apply-time snapshot.
+    public static let rowOutline = 120        // the applied outline style (op 3004), 0 = none
     public static let rowAppShadow = 112
     // Status codes the callback answers (the codex enum; kr stays reserved for Mach returns):
     public static let statusApplied: UInt64 = 1
@@ -395,6 +407,33 @@ public enum AgentBlob {
     /// reads the entry's back instead of rebuilding the blob).
     public static let patchCallAddrSlot = 3048
     public static let patchEntryAddrSlot = 3056
+    /// Window outline (op 3004): selectors, NSWindow's own shadowParameters IMP (the override's
+    /// pass-through; 0 = outline unavailable), our IMP's address (installer-prefilled), the
+    /// overridden-class table (teardown puts each back), and the method type "@@:".
+    public static let selShadowParamsSlot = 3064
+    public static let selSetShadowParamsSlot = 3072
+    public static let selMutableCopySlot = 3080
+    public static let selSetObjectForKeySlot = 3088
+    public static let selAutoreleaseSlot = 3096
+    public static let outlineOrigSlot = 3104
+    public static let outlineImpAddrSlot = 3112
+    public static let outlineClassCountSlot = 3120
+    public static let outlineClassTableSlot = 3128
+    public static let outlineClassTableCount = 4
+    public static let outlineTypesSlot = 3160
+    /// The four rim keys (CFStrings the entry creates: outer active, outer inactive, inner active,
+    /// inner inactive), the three outer densities (CFNumbers: none 0, gray 0.45, black 1.0 — index
+    /// style-1; the inner rims always take the first), their raw doubles, the two CF creators
+    /// (installer-prefilled) and the key names (C strings, 48-byte stride).
+    public static let rimKeySlot = 3168
+    public static let rimNumberSlot = 3200
+    public static let rimDoubleSlot = 3224
+    public static let cfStringCreateSlot = 3248
+    public static let cfNumberCreateSlot = 3256
+    public static let rimKeyNamesSlot = 3264
+    static let rimKeyNames = ["com.apple.WindowShadowRimDensityActive", "com.apple.WindowShadowRimDensityInactive",
+                              "com.apple.WindowShadowInnerRimDensityActive", "com.apple.WindowShadowInnerRimDensityInactive"]
+    static let rimDensities: [Double] = [0, 0.45, 1.0]
 
     public struct Built {
         public var code: [UInt32]
@@ -415,6 +454,9 @@ public enum AgentBlob {
         /// its absolute address into `shadowImpAddrSlot` and patches its first four words (a
         /// movImm64 placeholder) with the state-page base so the IMP can reach the op table.
         public var shadowImpOff: Int
+        /// The window-outline override of shadowParameters (16-aligned after the setHasShadow: IMP,
+        /// magic word before it); the installer patches its first four words with the state base.
+        public var outlineImpOff: Int
         /// The platform route's two functions (16-aligned after the IMP): patchCall, run on the
         /// main queue, and the patch entry the controller points x16 at.
         public var patchCallOff: Int
@@ -427,6 +469,7 @@ public enum AgentBlob {
         public var observerWordCount: Int
         public var teardownWordCount: Int
         public var shadowImpWordCount: Int
+        public var outlineImpWordCount: Int
         public var patchCallWordCount: Int
         public var patchEntryWordCount: Int
     }
@@ -468,7 +511,11 @@ public enum AgentBlob {
         let shadowImpOff = (teardownOff + teardown.bytes + 8 + 15) / 16 * 16
         var patchCall = Assembler()
         patchCall.assemblePatchCall()
-        let patchCallOff = (shadowImpOff + shadowImp.bytes + 15) / 16 * 16
+        var outlineImp = Assembler()
+        outlineImp.assembleOutlineImp()
+        // +8: the agent magic before the IMP, as for the setHasShadow: override (leftover reclaim).
+        let outlineImpOff = (shadowImpOff + shadowImp.bytes + 8 + 15) / 16 * 16
+        let patchCallOff = (outlineImpOff + outlineImp.bytes + 15) / 16 * 16
         let patchEntryOff = (patchCallOff + patchCall.bytes + 15) / 16 * 16
         var patchEntry = Assembler()
         patchEntry.assemblePatchEntry { index in pageSize - (patchEntryOff + 4 * index) }
@@ -493,7 +540,10 @@ public enum AgentBlob {
                         // (the override IMP's guard against a stale, address-reused row).
                         "class", "NSWindow", "windowNumber",
                         // The key read (msgh_id 3003): resolved individually after windowNumber.
-                        "isKeyWindow"]
+                        "isKeyWindow",
+                        // Window outline (msgh_id 3004): resolved individually after isKeyWindow.
+                        "shadowParameters", "_setShadowParameters", "mutableCopy", "setObject:forKey:",
+                        "autorelease"]
         var namesBlock = [UInt8]()
         for name in selNames {
             var bytes = Array(name.utf8)
@@ -525,6 +575,11 @@ public enum AgentBlob {
         code[shadowImpOff / 4 - 1] = UInt32(truncatingIfNeeded: magic >> 32)
         let shadowImpWords = shadowImp.resolve()
         code.append(contentsOf: shadowImpWords)
+        code.append(contentsOf: [UInt32](repeating: 0, count: outlineImpOff / 4 - code.count))
+        code[outlineImpOff / 4 - 2] = UInt32(truncatingIfNeeded: magic)
+        code[outlineImpOff / 4 - 1] = UInt32(truncatingIfNeeded: magic >> 32)
+        let outlineImpWords = outlineImp.resolve()
+        code.append(contentsOf: outlineImpWords)
         code.append(contentsOf: [UInt32](repeating: 0, count: patchCallOff / 4 - code.count))
         let patchCallWords = patchCall.resolve()
         code.append(contentsOf: patchCallWords)
@@ -564,12 +619,20 @@ public enum AgentBlob {
         // NUL-terminated C string in a state slot (so the observer passes &state[shadowTypesSlot]
         // without an adr into the code page).
         for (i, byte) in Array("v@:B".utf8).enumerated() { state[shadowTypesSlot + i] = byte }
+        // Window outline: the override's type "@@:", the three outer densities as raw doubles (the
+        // entry wraps them in CFNumbers), and the four rim key names (the entry makes CFStrings).
+        for (i, byte) in Array("@@:".utf8).enumerated() { state[outlineTypesSlot + i] = byte }
+        for (i, value) in rimDensities.enumerated() { put(rimDoubleSlot + 8 * i, value.bitPattern) }
+        for (i, name) in rimKeyNames.enumerated() {
+            for (j, byte) in Array(name.utf8).enumerated() { state[rimKeyNamesSlot + 48 * i + j] = byte }
+        }
         return Built(code: code, state: state, cbOff: cbOff, timerOff: timerOff,
                      observerOff: observerOff, teardownOff: teardownOff, shadowImpOff: shadowImpOff,
-                     patchCallOff: patchCallOff, patchEntryOff: patchEntryOff,
+                     outlineImpOff: outlineImpOff, patchCallOff: patchCallOff, patchEntryOff: patchEntryOff,
                      entryWordCount: entryWords.count, cbWordCount: cbWords.count,
                      timerWordCount: timerWords.count, observerWordCount: observerWords.count,
                      teardownWordCount: teardownWords.count, shadowImpWordCount: shadowImpWords.count,
+                     outlineImpWordCount: outlineImpWords.count,
                      patchCallWordCount: patchCallWords.count, patchEntryWordCount: patchEntryWords.count)
     }
 }
@@ -822,6 +885,59 @@ private extension AgentBlob.Assembler {
               Arc64.str(src: 0, base: 17, offset: AgentBlob.selIsKeyWindowSlot),
               // x0 held the SEL; the code below addresses state through x0. Restore it.
               Arc64.ldr(dst: 0, base: 31, offset: 56)])
+        // Window outline (op 3004): the five selectors, in selNames after isKeyWindow.
+        for slot in [AgentBlob.selShadowParamsSlot, AgentBlob.selSetShadowParamsSlot, AgentBlob.selMutableCopySlot,
+                     AgentBlob.selSetObjectForKeySlot, AgentBlob.selAutoreleaseSlot] {
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+                  Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selNameCursorSlot),
+                  Arc64.addImmBytes(dst: 1, src: 1, imm: 32),
+                  Arc64.str(src: 1, base: 17, offset: AgentBlob.selNameCursorSlot),
+                  Arc64.movReg(dst: 0, src: 1),
+                  Arc64.ldr(dst: 16, base: 17, offset: tSelReg),
+                  Arc64.blr(16)])
+            branch(.cbz(src: 0, nonzero: false), "failSel")
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+                  Arc64.str(src: 0, base: 17, offset: slot)])
+        }
+        // NSWindow's own shadowParameters IMP: the override's pass-through and the install guard.
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+              Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.nsWindowClassSlot),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selShadowParamsSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.classGetMethodImpSlot),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 17, base: 31, offset: 56),
+              Arc64.str(src: 0, base: 17, offset: AgentBlob.outlineOrigSlot)])
+        // The rim keys (CFStringCreateWithCString, UTF-8) and outer densities (CFNumberCreate,
+        // double). A failure turns the outline op off (outlineOrig = 0); the agent still comes up.
+        for i in 0..<4 {
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+                  Arc64.movz(dst: 0, value: 0),
+                  Arc64.addImm(dst: 1, src: 17, imm: AgentBlob.rimKeyNamesSlot + 48 * i),
+                  Arc64.movz(dst: 2, value: 0x0100),
+                  Arc64.movk(dst: 2, value: 0x0800, shift: 16),   // kCFStringEncodingUTF8
+                  Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.cfStringCreateSlot),
+                  Arc64.blr(16)])
+            branch(.cbz(src: 0, nonzero: false), "outlineOff")
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+                  Arc64.str(src: 0, base: 17, offset: AgentBlob.rimKeySlot + 8 * i)])
+        }
+        for i in 0..<3 {
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+                  Arc64.movz(dst: 0, value: 0),
+                  Arc64.movz(dst: 1, value: 13),                   // kCFNumberDoubleType
+                  Arc64.addImm(dst: 2, src: 17, imm: AgentBlob.rimDoubleSlot + 8 * i),
+                  Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.cfNumberCreateSlot),
+                  Arc64.blr(16)])
+            branch(.cbz(src: 0, nonzero: false), "outlineOff")
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+                  Arc64.str(src: 0, base: 17, offset: AgentBlob.rimNumberSlot + 8 * i)])
+        }
+        branch(.plain, "outlineReady")
+        label("outlineOff")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
+              Arc64.strZero(base: 17, offset: AgentBlob.outlineOrigSlot)])
+        label("outlineReady")
+        emit([Arc64.ldr(dst: 0, base: 31, offset: 56)])   // the code below addresses state through x0
         // Sandbox rendezvous: when the controller planted a receive right (plantedPort != 0), wrap
         // it with CFMachPortCreateWithPort — no bootstrap port, no service name, no register, so a
         // sandboxed app (which may not bootstrap_register — err 1100) comes up live. Otherwise the
@@ -1104,6 +1220,9 @@ private extension AgentBlob.Assembler {
               Arc64.cmpImm(src: 16, imm: 3003)])
         branch(.cond(0), "opK")
         emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
+              Arc64.cmpImm(src: 16, imm: 3004)])   // the window-outline op
+        branch(.cond(0), "opO")
+        emit([Arc64.ldr32(dst: 16, base: 1, offset: 20),
               Arc64.cmpImm(src: 16, imm: 4001)])   // the wake timer's internal APPLY_PENDING
         branch(.cond(0), "drainPending")
         branch(.plain, "ping")
@@ -1268,6 +1387,9 @@ private extension AgentBlob.Assembler {
         // deferred with the row marked pending, and only the wake timer's 4001 drain completes
         // pending rows.
         // Every live value lives in a frame slot and is reloaded after every call.
+        label("opO")
+        emit([Arc64.movz(dst: 9, value: 4)])   // style travels in the buttons word → rowButtons
+        branch(.plain, "opGo")
         label("opK")
         emit([Arc64.movz(dst: 9, value: 3)])
         branch(.plain, "opGo")
@@ -1714,6 +1836,10 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
               Arc64.blr(16),
               Arc64.str(src: 0, base: 31, offset: 136)])
+        // The outline op (3004) has its own path: no capture, no corner/decoration/buttons.
+        emit([Arc64.ldr(dst: 0, base: 31, offset: 96),
+              Arc64.cmpImm(src: 0, imm: 4)])
+        branch(.cond(0), "mutOutline")
         // Capability gate before any mutation (codex): the setters must respond on the
         // receivers. respondsToSelector: on nil answers NO, which gates nil receivers safely.
         emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
@@ -1967,6 +2093,118 @@ private extension AgentBlob.Assembler {
                   Arc64.blr(16)])
             label("btn\(i)Done")
         }
+        branch(.plain, "mutSuccess")
+        label("mutOutline")
+        // Available: the entry found NSWindow's shadowParameters and built the rim values.
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineOrigSlot)])
+        branch(.cbz(src: 16, nonzero: false), "unsupported")
+        for sel in [AgentBlob.selShadowParamsSlot, AgentBlob.selSetShadowParamsSlot] {
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+                  Arc64.ldr(dst: 0, base: 31, offset: 128),
+                  Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selRespondsSlot),
+                  Arc64.ldr(dst: 2, base: 17, offset: sel),
+                  Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+                  Arc64.blr(16)])
+            branch(.cbz(src: 0, nonzero: false), "unsupported")
+        }
+        // Style 0 gives the outline back: no override needed, AppKit's spec is applied again.
+        emit([Arc64.ldr(dst: 0, base: 31, offset: 104)])
+        branch(.cbz(src: 0, nonzero: false), "olSet")
+        // cls = [window class] → [sp,136] (the titlebar slot; unused on this path)
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 0, base: 31, offset: 128),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selClassSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16),
+              Arc64.str(src: 0, base: 31, offset: 136)])
+        // Recorded already: the override is in place.
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 9, base: 17, offset: AgentBlob.outlineClassCountSlot),
+              Arc64.addImm(dst: 3, src: 17, imm: AgentBlob.outlineClassTableSlot)])
+        label("olDedup")
+        branch(.cbz(src: 9, nonzero: false), "olGuard")
+        emit([Arc64.ldr(dst: 11, base: 3, offset: 0),
+              Arc64.ldr(dst: 0, base: 31, offset: 136),
+              Arc64.cmpReg(lhs: 11, rhs: 0)])
+        branch(.cond(0), "olSet")
+        emit([Arc64.addImmBytes(dst: 3, src: 3, imm: 8),
+              Arc64.subImmBytes(dst: 9, src: 9, imm: 1)])
+        branch(.plain, "olDedup")
+        // The class's current shadowParameters, stripped into x9: ours (inherited from an
+        // overridden superclass, e.g. NSWindow) — in place; NSWindow's own or a NoBorder leftover
+        // (magic before it) — install; anything else is the app's own: leave the class alone.
+        label("olGuard")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 0, base: 31, offset: 136),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selShadowParamsSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.classGetInstanceMethodSlot),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodGetImpSlot),
+              Arc64.blr(16),
+              Arc64.movReg(dst: 9, src: 0),
+              Arc64.xpaci(9),
+              Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineImpAddrSlot),
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
+        branch(.cond(0), "olSet")
+        emit([Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineOrigSlot),
+              Arc64.xpaci(16),
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
+        branch(.cond(0), "olInstall")
+        emit([Arc64.subImmBytes(dst: 1, src: 9, imm: 8),
+              Arc64.ldr(dst: 1, base: 1, offset: 0),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.magicSlot),
+              Arc64.cmpReg(lhs: 1, rhs: 16)])
+        branch(.cond(1), "unsupported")
+        label("olInstall")
+        // Never install what teardown cannot undo: the class must fit the table.
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 9, base: 17, offset: AgentBlob.outlineClassCountSlot),
+              Arc64.cmpImm(src: 9, imm: AgentBlob.outlineClassTableCount)])
+        branch(.cond(2), "unsupported")   // b.hs: full
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 0, base: 31, offset: 136),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selShadowParamsSlot),
+              Arc64.ldr(dst: 2, base: 17, offset: AgentBlob.outlineImpAddrSlot),
+              Arc64.paciza(2),
+              Arc64.addImm(dst: 3, src: 17, imm: AgentBlob.outlineTypesSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.classAddMethodSlot),
+              Arc64.blr(16)])
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 0, base: 31, offset: 136),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selShadowParamsSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.classGetInstanceMethodSlot),
+              Arc64.blr(16)])
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.outlineImpAddrSlot),
+              Arc64.paciza(1),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodSetImpSlot),
+              Arc64.blr(16)])
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 9, base: 17, offset: AgentBlob.outlineClassCountSlot),
+              Arc64.addImm(dst: 3, src: 17, imm: AgentBlob.outlineClassTableSlot),
+              Arc64.movz(dst: 11, value: 8),
+              Arc64.mul(dst: 10, lhs: 9, rhs: 11),
+              Arc64.addReg(dst: 3, lhs: 3, rhs: 10),
+              Arc64.ldr(dst: 0, base: 31, offset: 136),
+              Arc64.str(src: 0, base: 3, offset: 0),
+              Arc64.addImmBytes(dst: 9, src: 9, imm: 1),
+              Arc64.str(src: 9, base: 17, offset: AgentBlob.outlineClassCountSlot)])
+        // rowOutline = style and rowObject = window BEFORE _setShadowParameters: AppKit asks
+        // shadowParameters inside that call, and the IMP finds the row by both.
+        label("olSet")
+        emit([Arc64.ldr(dst: 2, base: 31, offset: 120),
+              Arc64.ldr(dst: 0, base: 31, offset: 104),
+              Arc64.str(src: 0, base: 2, offset: AgentBlob.rowOutline),
+              Arc64.ldr(dst: 0, base: 31, offset: 128),
+              Arc64.str(src: 0, base: 2, offset: AgentBlob.rowObject),
+              Arc64.ldr(dst: 17, base: 31, offset: 64),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selSetShadowParamsSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16)])
+        label("mutSuccess")
         // Success: record the row, release the window, depth down, ACK applied/restored.
         // (Every value crosses a call in a slot; the status register is chosen here, after the
         // row writes, so [sp,#144] — the status slot — is written, not read.)
@@ -1974,8 +2212,16 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 0, base: 31, offset: 80),
               Arc64.str(src: 0, base: 2, offset: AgentBlob.rowDoneGen),
               Arc64.ldr(dst: 0, base: 31, offset: 96),
-              Arc64.cmpImm(src: 0, imm: 1)])
+              Arc64.cmpImm(src: 0, imm: 4)])
+        branch(.cond(1), "successByOp")   // b.ne: apply / restore
+        // The outline op: style 0 gave the outline back (restored), any other style applied it.
+        emit([Arc64.ldr(dst: 0, base: 31, offset: 104)])
+        branch(.cbz(src: 0, nonzero: true), "successApplied")
+        branch(.plain, "successRestored")
+        label("successByOp")
+        emit([Arc64.cmpImm(src: 0, imm: 1)])
         branch(.cond(0), "successApplied")
+        label("successRestored")
         emit([Arc64.movz(dst: 16, value: UInt16(AgentBlob.statusRestored))])
         branch(.plain, "successRecord")
         label("successApplied")
@@ -2660,6 +2906,46 @@ private extension AgentBlob.Assembler {
               Arc64.str(src: 9, base: 31, offset: 8)])
         branch(.plain, "tdShadowLoop")
         label("tdShadowDone")
+        // Window outline: put shadowParameters back on every recorded class the same way.
+        emit([Arc64.strZero(base: 31, offset: 8)])
+        label("tdOutlineLoop")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 0),
+              Arc64.ldr(dst: 9, base: 31, offset: 8),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineClassCountSlot),
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
+        branch(.cond(2), "tdOutlineDone")
+        emit([Arc64.addImm(dst: 2, src: 17, imm: AgentBlob.outlineClassTableSlot),
+              Arc64.movz(dst: 11, value: 8),
+              Arc64.mul(dst: 10, lhs: 9, rhs: 11),
+              Arc64.addReg(dst: 2, lhs: 2, rhs: 10),
+              Arc64.ldr(dst: 0, base: 2, offset: 0),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selShadowParamsSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.classGetInstanceMethodSlot),
+              Arc64.blr(16),
+              Arc64.str(src: 0, base: 31, offset: 16)])
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 0),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.outlineOrigSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodSetImpSlot),
+              Arc64.blr(16)])
+        emit([Arc64.movReg(dst: 9, src: 0),
+              Arc64.xpaci(9),
+              Arc64.ldr(dst: 17, base: 31, offset: 0),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineImpAddrSlot),
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
+        branch(.cond(0), "tdOutlineNext")   // it was ours: put back
+        emit([Arc64.movReg(dst: 1, src: 0),   // a swizzle stacked on ours: give it back, keep the pages
+              Arc64.ldr(dst: 0, base: 31, offset: 16),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodSetImpSlot),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 17, base: 31, offset: 0),
+              Arc64.movz(dst: 16, value: 1),
+              Arc64.str(src: 16, base: 17, offset: AgentBlob.keepPagesSlot)])
+        label("tdOutlineNext")
+        emit([Arc64.ldr(dst: 9, base: 31, offset: 8),
+              Arc64.addImmBytes(dst: 9, src: 9, imm: 1),
+              Arc64.str(src: 9, base: 31, offset: 8)])
+        branch(.plain, "tdOutlineLoop")
+        label("tdOutlineDone")
         // Retire every op-table row (zero rowOp). When the pages are freed this is a harmless no-op;
         // when they are kept (a stacked swizzle still calls our IMP, keepPages), it turns the IMP
         // into a pure pass-through so no stale op==1 row keeps forcing a window's shadow off (#3).
@@ -2865,6 +3151,96 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 0, base: 31, offset: 16),
               Arc64.ldp(dst: 29, dst2: 30, base: 31, offset: 0),
               Arc64.addImm(dst: 31, src: 31, imm: 32),
+              Arc64.ret()])
+    }
+
+    /// The window-outline override of -[NSWindow shadowParameters] (op 3004). AppKit's spec comes
+    /// from the original (signed: blraaz); for a window whose row is an outline row (rowOp 4,
+    /// rowOutline 1–3, same object and window number) the answer is a copy with the outer rims set to
+    /// the style's density and the inner rims to 0, autoreleased like the original's.
+    mutating func assembleOutlineImp() {
+        emit(Arc64.movImm64(dst: 17, value: 0))   // the state base — installer-patched, first four words
+        emit([Arc64.subImm(dst: 31, src: 31, imm: 64),
+              Arc64.stp(dst: 29, dst2: 30, base: 31, offset: 48),
+              Arc64.addImm(dst: 29, src: 31, imm: 48),
+              Arc64.str(src: 0, base: 31, offset: 0),       // self
+              Arc64.str(src: 17, base: 31, offset: 16),     // state
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineOrigSlot),
+              Arc64.blraaz(16),                             // x0 = AppKit's spec (x0/x1 still self/_cmd)
+              Arc64.str(src: 0, base: 31, offset: 24)])     // the answer, unless replaced below
+        branch(.cbz(src: 0, nonzero: false), "olRet")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 16),
+              Arc64.movz(dst: 9, value: UInt16(AgentBlob.opTableCount)),
+              Arc64.movz(dst: 10, value: UInt16(AgentBlob.opTableSlot)),
+              Arc64.addReg(dst: 10, lhs: 10, rhs: 17)])
+        label("olScan")
+        emit([Arc64.ldr(dst: 11, base: 10, offset: AgentBlob.rowObject),
+              Arc64.ldr(dst: 0, base: 31, offset: 0),
+              Arc64.cmpReg(lhs: 11, rhs: 0)])
+        branch(.cond(1), "olNext")
+        emit([Arc64.ldr(dst: 11, base: 10, offset: AgentBlob.rowOp),
+              Arc64.cmpImm(src: 11, imm: 4)])
+        branch(.cond(1), "olNext")
+        emit([Arc64.ldr(dst: 11, base: 10, offset: AgentBlob.rowOutline)])
+        branch(.cbz(src: 11, nonzero: false), "olNext")
+        emit([Arc64.str(src: 10, base: 31, offset: 32),
+              Arc64.str(src: 9, base: 31, offset: 40),
+              Arc64.ldr(dst: 17, base: 31, offset: 16),
+              Arc64.ldr(dst: 0, base: 31, offset: 0),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selWindowNumberSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 10, base: 31, offset: 32),
+              Arc64.ldr(dst: 11, base: 10, offset: AgentBlob.rowWid),
+              Arc64.cmpReg(lhs: 0, rhs: 11)])
+        branch(.cond(0), "olFound")
+        emit([Arc64.ldr(dst: 9, base: 31, offset: 40)])
+        label("olNext")
+        emit([Arc64.addImmBytes(dst: 10, src: 10, imm: AgentBlob.opEntryBytes),
+              Arc64.subImmBytes(dst: 9, src: 9, imm: 1)])
+        branch(.cbz(src: 9, nonzero: true), "olScan")
+        branch(.plain, "olRet")
+        label("olFound")
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 16),
+              Arc64.ldr(dst: 0, base: 31, offset: 24),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selMutableCopySlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16)])
+        branch(.cbz(src: 0, nonzero: false), "olRet")   // no copy: AppKit's own spec stands
+        emit([Arc64.str(src: 0, base: 31, offset: 24),
+              Arc64.ldr(dst: 10, base: 31, offset: 32),
+              Arc64.ldr(dst: 11, base: 10, offset: AgentBlob.rowOutline),
+              Arc64.cmpImm(src: 11, imm: 4)])
+        branch(.cond(3), "olStyleOK")   // b.lo: 1–3
+        emit([Arc64.movz(dst: 11, value: 3)])
+        label("olStyleOK")
+        emit([Arc64.subImmBytes(dst: 11, src: 11, imm: 1),
+              Arc64.movz(dst: 12, value: 8),
+              Arc64.mul(dst: 11, lhs: 11, rhs: 12),
+              Arc64.ldr(dst: 17, base: 31, offset: 16),
+              Arc64.addReg(dst: 11, lhs: 11, rhs: 17),
+              Arc64.ldr(dst: 11, base: 11, offset: AgentBlob.rimNumberSlot),
+              Arc64.str(src: 11, base: 31, offset: 40)])   // the outer density for this style
+        for (i, outer) in [(0, true), (1, true), (2, false), (3, false)] {
+            emit([Arc64.ldr(dst: 17, base: 31, offset: 16),
+                  Arc64.ldr(dst: 0, base: 31, offset: 24),
+                  Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selSetObjectForKeySlot),
+                  outer ? Arc64.ldr(dst: 2, base: 31, offset: 40)
+                        : Arc64.ldr(dst: 2, base: 17, offset: AgentBlob.rimNumberSlot),
+                  Arc64.ldr(dst: 3, base: 17, offset: AgentBlob.rimKeySlot + 8 * i),
+                  Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+                  Arc64.blr(16)])
+        }
+        emit([Arc64.ldr(dst: 17, base: 31, offset: 16),
+              Arc64.ldr(dst: 0, base: 31, offset: 24),
+              Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selAutoreleaseSlot),
+              Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+              Arc64.blr(16),
+              Arc64.str(src: 0, base: 31, offset: 24)])
+        label("olRet")
+        emit([Arc64.ldr(dst: 0, base: 31, offset: 24),
+              Arc64.ldp(dst: 29, dst2: 30, base: 31, offset: 48),
+              Arc64.addImm(dst: 31, src: 31, imm: 64),
               Arc64.ret()])
     }
 }

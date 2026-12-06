@@ -108,6 +108,45 @@ public final class AgentEngine: ChangeEngine {
     }
 
     @discardableResult
+    public func outline(pid: pid_t, windows: [UInt32], style: OutlineStyle?) -> [UInt32] {
+        guard let holder = holderFor(pid) else { return windows }
+        switch Self.outlineGate(live: holder.base != nil, outlines: holder.client.outlines) {
+        case .askAgain:
+            return windows   // no live agent yet (install or adoption pending): ask on a later scan
+        case .unsupported:
+            // A live agent adopted from an older NoBorder cannot restyle: leave its windows alone.
+            if saidOp.insert("o-old \(pid)").inserted { log("outline unsupported \(pid): agent predates it") }
+            return []
+        case .send:
+            break
+        }
+        var again = [UInt32]()
+        for wid in windows {
+            let began = Self.now()
+            let status = asking(pid, holder.client) { holder.client.outline(wid: wid, style: style?.rawValue ?? 0) }
+            let kind = status.map { String(describing: $0) } ?? "nil(\(holder.client.lastOpStage ?? "?"))"
+            Diagnostics.debug("op outline \(style.map { "\($0)" } ?? "off") \(pid) \(wid): \(kind) in \(Self.milliseconds(since: began)) ms")
+            if saidOp.insert("o \(pid) \(kind)").inserted { log("outline result \(pid) \(wid) \(kind)") }
+            if Self.applyHandsBack(status, stage: holder.client.lastOpStage) { again.append(wid) }
+        }
+        if !again.isEmpty {
+            log("skipped (not parked) \(pid) " + again.map(String.init).joined(separator: " "))
+        }
+        return again
+    }
+
+    enum OutlineGate: Equatable { case askAgain, unsupported, send }
+
+    /// Whether an outline request goes to the agent. `outlines` reads the agent's manifest, which
+    /// needs a live agent: before it is live (measured 2026-12-06: Telegram's adoption pending at
+    /// launch) the answer is "ask again", not "too old" — that read as old and the windows were
+    /// counted done, un-outlined, until the style next changed.
+    static func outlineGate(live: Bool, outlines: Bool) -> OutlineGate {
+        guard live else { return .askAgain }
+        return outlines ? .send : .unsupported
+    }
+
+    @discardableResult
     public func restore(pid: pid_t, windows: [UInt32]) -> [UInt32] {
         guard let holder = holderFor(pid) else { return windows }
         var again = [UInt32]()

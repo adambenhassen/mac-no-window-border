@@ -63,6 +63,9 @@ public enum Arc64 {
     /// braaz x<n>: branch through a code pointer signed IA/zero (an IMP the runtime handed us).
     public static func braaz(_ register: Int) -> UInt32 { 0xD61F_081F | (UInt32(register & 0x1F) << 5) }
 
+    /// blraaz x<n>: call through a code pointer signed IA/zero (an IMP the runtime handed us).
+    public static func blraaz(_ register: Int) -> UInt32 { 0xD63F_081F | (UInt32(register & 0x1F) << 5) }
+
     /// str xzr, [x<b>, #<offset>] — writing zero, which is how the script marks itself finished.
     public static func strZero(base: Int, offset: Int) -> UInt32 {
         precondition(offset % 8 == 0 && offset >= 0 && offset < 64 * 1024)
