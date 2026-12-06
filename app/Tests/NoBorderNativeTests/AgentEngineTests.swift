@@ -19,6 +19,17 @@ final class AgentEngineTests: XCTestCase {
         }
     }
 
+    /// The platform route: an attach the system refuses, an app that does not end up debugged, or a
+    /// code page that will not take the patch hold for the process's life; a stop that landed on
+    /// another thread is a moment.
+    func testPlatformRefusals() {
+        for failure in [PlatformEntry.attachRefused, PlatformEntry.notDebugged, PlatformEntry.patchFailed] {
+            XCTAssertTrue(AgentEngine.isPermanentRefusal(failure: failure, installErr: nil), failure)
+        }
+        XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: "platform-stop-not-main", installErr: nil))
+        XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: "platform-no-stop", installErr: nil))
+    }
+
     func testMomentaryRefusalsAreRetried() {
         XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: nil, installErr: nil), "no report")
         XCTAssertFalse(AgentEngine.isPermanentRefusal(failure: nil, installErr: 0), "no blob error")

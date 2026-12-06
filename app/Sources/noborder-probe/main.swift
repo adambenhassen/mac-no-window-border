@@ -80,6 +80,8 @@ func receiveStatus(_ name: mach_port_name_t) -> (kr: Int32, status: [UInt32]) {
 // task_swap_mach_voucher are KERN_NOT_SUPPORTED stubs on macOS 15, so no voucher
 // manipulation explains it). The install verbs here install, inspect, and report; the
 // rendezvous runs in tests via build/noborder-tool.
+// Tests only: tests/platform.sh enters Apple apps through the platform route.
+if ProcessInfo.processInfo.environment["NOBORDER_INCLUDE_APPLE_APPS"] == "1" { PlatformEntry.isOn = true }
 switch args[1] {
 case "taskport":
     print("taskport \(pid) ok")

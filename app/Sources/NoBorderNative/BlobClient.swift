@@ -535,14 +535,20 @@ public final class BlobClient: @unchecked Sendable {
         lastInstallErr = nil
         if install.failure == nil, let report = install.report, report.ready == 1 {
             agentBase = report.base
-            rzService = report.serviceName
-            recordInstall(base: report.base, service: report.serviceName)
+            if report.ctrlSend != 0 {   // the platform route: always planted
+                planted = true
+                plantedCtrlSend = report.ctrlSend
+                sendRemote = report.ctrlSend
+            } else {
+                rzService = report.serviceName
+                recordInstall(base: report.base, service: report.serviceName)
+            }
             return report.base
         }
         // Busy target: the entry is enqueued but has not run within the budget. Keep the pages and
         // poll `ready` on later scans; do not re-install.
         if let report = install.report, report.result == .timedOut {
-            pending = (report.base, report.serviceName, false, 0, nil)
+            pending = (report.base, report.serviceName, report.ctrlSend != 0, report.ctrlSend, nil)
             pendingPolls = 0
             lastInstallFailure = "pending"
             return nil

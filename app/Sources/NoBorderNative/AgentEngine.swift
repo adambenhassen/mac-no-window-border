@@ -42,7 +42,9 @@ public final class AgentEngine: ChangeEngine {
     /// in a day (measured 2026-10-22). `AgentInstaller.executableRefusals`: the installer's answers from
     /// the target's executable — its path or its architecture — which hold for as long as the process runs.
     static func isPermanentRefusal(failure: String?, installErr: UInt64?) -> Bool {
-        installErr == 1100 || failure.map(AgentInstaller.executableRefusals.contains) == true
+        installErr == 1100 || failure.map {
+            AgentInstaller.executableRefusals.contains($0) || PlatformEntry.permanentRefusals.contains($0)
+        } == true
     }
 
     /// Whether to keep a refusal for the process's life: a permanent one, on a holder bound to a known

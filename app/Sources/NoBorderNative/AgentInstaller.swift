@@ -61,13 +61,18 @@ public final class AgentInstaller {
         guard let addresses = AgentAddresses.current() else { return (nil, "no-agent-addresses") }
         guard let execAddresses = AddressTable.current() else { return (nil, "no-exec-addresses") }
         guard let arch = Self.architecture(of: pid_t(truncatingIfNeeded: pid)) else { return (nil, "unreadable-executable") }
-        guard arch == .arm64 else {
-            return (nil, arch == .arm64e ? Self.arm64eRefusal : Self.notArm64Refusal)
+        let path = Self.executablePath(pid_t(truncatingIfNeeded: pid))
+        let platform: Bool
+        switch Self.route(platform: path.map(Self.isPlatformPath), arch: arch,
+                          appleAppsAllowed: PlatformEntry.allowed) {
+        case .refuse(let reason): return (nil, reason)
+        case .executor: platform = false
+        case .platform: platform = true
         }
-        guard let path = Self.executablePath(pid_t(truncatingIfNeeded: pid)) else {
-            return (nil, "unreadable-executable-path")
-        }
-        guard !Self.isPlatformPath(path) else { return (nil, Self.platformRefusal) }
+        if platform && PlatformEntry.dispatchAsyncF == nil { return (nil, "no-dispatch-async-f") }
+        // The platform route is always planted: one entry per install (an attach each), no
+        // bootstrap attempt first — Safari is sandboxed, and the planted path serves any app.
+        let plant = plantPort || platform
         guard let main = task.mainThread() else { return (nil, "no-main-thread") }
 
         let namePrefix = Self.namePrefix()
@@ -106,6 +111,13 @@ public final class AgentInstaller {
         for (index, value) in addresses.table.enumerated() {
             put(AgentBlob.tableSlot + 8 * index, value)
         }
+        if platform {
+            put(AgentBlob.dispatchAsyncFSlot, PlatformEntry.dispatchAsyncF ?? 0)
+            put(AgentBlob.dispatchMainQueueSlot, execAddresses.dispatchMainQueue)
+            put(AgentBlob.patchCallAddrSlot, base &+ UInt64(blob.patchCallOff))
+            put(AgentBlob.patchEntryAddrSlot, base &+ UInt64(blob.patchEntryOff))
+            put(AgentBlob.patchFnSlot, base)   // the entry: the code page's first word
+        }
         // Sandbox rendezvous: allocate a RECEIVE right in the target and extract a SEND to ourselves,
         // giving the blob a channel with no bootstrap (a sandboxed app may not bootstrap_register —
         // err 1100). Plant the target-space receive name; the entry wraps it (CFMachPortCreateWithPort)
@@ -113,7 +125,7 @@ public final class AgentInstaller {
         // back to the bootstrap path.
         var ctrlSend: mach_port_t = 0
         var plantedName: mach_port_name_t = 0
-        if plantPort, mach_port_allocate(task.port, MACH_PORT_RIGHT_RECEIVE, &plantedName) == KERN_SUCCESS {
+        if plant, mach_port_allocate(task.port, MACH_PORT_RIGHT_RECEIVE, &plantedName) == KERN_SUCCESS {
             var extracted: mach_port_t = 0
             var extractedType: mach_msg_type_name_t = 0
             if mach_port_extract_right(task.port, plantedName,
@@ -156,6 +168,13 @@ public final class AgentInstaller {
             return (nil, "vm_protect kr=\(codeProtect)/\(stateProtect)")
         }
 
+        if platform {
+            return enterPlatform(pid: pid, main: main, base: base, stub: base &+ UInt64(blob.patchEntryOff),
+                                 stopLimit: stopLimit, serviceName: namePrefix + String(pid), ctrlSend: ctrlSend) {
+                dropPlant()
+                vm_deallocate(task.port, address, vm_size_t(AgentBlob.regionBytes))
+            }
+        }
         let script = RemoteScript.blobEntry(state: base &+ UInt64(AgentBlob.pageSize), entry: base)
         let executor = RemoteExecutor(task: task)
         let (result, stop) = executor.run(script, on: main, addresses: execAddresses,
@@ -199,6 +218,9 @@ public final class AgentInstaller {
     /// The pages also stay when the teardown found a swizzle stacked on the setHasShadow: override
     /// (`keepPagesSlot`): that swizzle calls our IMP as its original, so freeing would crash the app.
     public func remove(pid: UInt64, base: UInt64) -> (result: RunResult, stopNanoseconds: Int, failure: String?) {
+        if let path = Self.executablePath(pid_t(truncatingIfNeeded: pid)), Self.isPlatformPath(path) {
+            return removePlatform(pid: pid, base: base)
+        }
         guard let addresses = AddressTable.current() else { return (.failed("remove-preflight"), 0,"no-exec-addresses") }
         guard let main = task.mainThread() else { return (.failed("remove-preflight"), 0,"no-main-thread") }
         let script = RemoteScript.blobRemove(state: base &+ UInt64(AgentBlob.pageSize))
@@ -211,6 +233,75 @@ public final class AgentInstaller {
         guard keep == 0 else { return (.ok, stop, keep == nil ? "kept-pages-unreadable" : "kept-pages-stacked-swizzle") }
         let kr = vm_deallocate(task.port, vm_address_t(base), vm_size_t(AgentBlob.regionBytes))
         return (.ok, stop, kr == KERN_SUCCESS ? nil : "vm_deallocate kr=\(kr)")
+    }
+
+    /// The platform route (Apple apps): one entry through the attach stop, then wait for patchCall
+    /// to have run the entry on the main queue, as the executor waits on its completion flag. No
+    /// FaultGuard here: its recovery sets thread state, which XNU kills us for on these apps.
+    private func enterPlatform(pid: UInt64, main: MainThread, base: UInt64, stub: UInt64, stopLimit: TimeInterval,
+                               serviceName: String, ctrlSend: mach_port_t,
+                               release: () -> Void) -> (report: Report?, failure: String?) {
+        let state = base &+ UInt64(AgentBlob.pageSize)
+        let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let (outcome, detail) = PlatformEntry.enter(
+            pid: pid_t(truncatingIfNeeded: pid), task: task.port, mainID: main.id, stub: stub,
+            arrived: state &+ UInt64(AgentBlob.patchArrivedSlot), go: state &+ UInt64(AgentBlob.patchGoSlot))
+        Diagnostics.debug("platform entry \(pid): \(detail)")
+        if case .refused(let reason) = outcome {
+            release()
+            return (nil, reason)
+        }
+        let done = waitWord(at: state &+ UInt64(AgentBlob.patchDoneSlot), limit: stopLimit)
+        let report = Report(result: done ? .ok : .timedOut, entryDone: done,
+                            ready: task.readWord(at: state &+ UInt64(AgentBlob.readySlot)),
+                            err: task.readWord(at: state &+ UInt64(AgentBlob.errSlot)),
+                            base: base, stopNanoseconds: Int(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began),
+                            serviceName: serviceName, ctrlSend: ctrlSend)
+        // Not done: patchCall is queued (or the stub still on its way) and will run — keep the
+        // pages and the planted send, as for a timed-out executor entry; BlobClient polls `ready`.
+        return (report, done ? nil : "entry-timed-out")
+    }
+
+    /// Removal on the platform route: the same entry, with patchCall running the teardown.
+    private func removePlatform(pid: UInt64, base: UInt64) -> (result: RunResult, stopNanoseconds: Int, failure: String?) {
+        guard PlatformEntry.allowed else { return (.failed("remove-preflight"), 0, "platform-not-allowed") }
+        guard let main = task.mainThread() else { return (.failed("remove-preflight"), 0, "no-main-thread") }
+        let state = base &+ UInt64(AgentBlob.pageSize)
+        guard let teardown = task.readWord(at: state &+ UInt64(AgentBlob.teardownAddrSlot)),
+              let stub = task.readWord(at: state &+ UInt64(AgentBlob.patchEntryAddrSlot)),
+              [AgentBlob.patchArrivedSlot, AgentBlob.patchGoSlot, AgentBlob.patchDoneSlot]
+                .allSatisfy({ writeWord(0, at: state &+ UInt64($0)) }),
+              writeWord(teardown, at: state &+ UInt64(AgentBlob.patchFnSlot))
+        else { return (.failed("remove-preflight"), 0, "state-unreachable") }
+        let began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        let (outcome, detail) = PlatformEntry.enter(
+            pid: pid_t(truncatingIfNeeded: pid), task: task.port, mainID: main.id, stub: stub,
+            arrived: state &+ UInt64(AgentBlob.patchArrivedSlot), go: state &+ UInt64(AgentBlob.patchGoSlot))
+        Diagnostics.debug("platform removal \(pid): \(detail)")
+        let stop = { Int(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) }
+        if case .refused(let reason) = outcome { return (.failed("remove-entry"), stop(), reason) }
+        guard waitWord(at: state &+ UInt64(AgentBlob.patchDoneSlot), limit: 2.0) else {
+            return (.timedOut, stop(), "remove-timed-out")   // a queued teardown may still run: keep the pages
+        }
+        let keep = task.readWord(at: state &+ UInt64(AgentBlob.keepPagesSlot))
+        guard keep == 0 else { return (.ok, stop(), keep == nil ? "kept-pages-unreadable" : "kept-pages-stacked-swizzle") }
+        let kr = vm_deallocate(task.port, vm_address_t(base), vm_size_t(AgentBlob.regionBytes))
+        return (.ok, stop(), kr == KERN_SUCCESS ? nil : "vm_deallocate kr=\(kr)")
+    }
+
+    /// Polls a target word until it reads 1 or `limit` passes.
+    private func waitWord(at address: UInt64, limit: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(limit)
+        repeat {
+            if task.readWord(at: address) == 1 { return true }
+            usleep(500)
+        } while Date() < deadline
+        return false
+    }
+
+    private func writeWord(_ value: UInt64, at address: UInt64) -> Bool {
+        var word = value
+        return withUnsafeBytes(of: &word) { write(Array($0), at: address) }
     }
 
     /// One state slot, read back from the target (the sandbox-rendezvous proof reads the callback
@@ -358,6 +449,16 @@ public final class AgentInstaller {
         return String(cString: buffer)
     }
 
+    enum Route: Equatable { case executor, platform, refuse(String) }
+
+    /// Which entry a target gets. `platform` is nil when the executable path was unreadable.
+    static func route(platform: Bool?, arch: Architecture, appleAppsAllowed: Bool) -> Route {
+        if arch == .other { return .refuse(notArm64Refusal) }
+        guard let platform else { return .refuse(arch == .arm64e ? arm64eRefusal : "unreadable-executable-path") }
+        if platform { return appleAppsAllowed ? .platform : .refuse(platformRefusal) }
+        return arch == .arm64 ? .executor : .refuse(arm64eRefusal)
+    }
+
     static func isPlatformPath(_ path: String) -> Bool {
         for prefix in ["/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/private/etc/"]
         where path.hasPrefix(prefix) { return true }
@@ -366,7 +467,7 @@ public final class AgentInstaller {
 
     // MARK: refusing arm64e
 
-    private enum Architecture { case arm64, arm64e, other }
+    enum Architecture { case arm64, arm64e, other }
 
     /// The target executable's architecture, from its on-disk Mach header: the blob is plain
     /// arm64, and the signed-pointer calling conventions of arm64e are unvalidated for a
