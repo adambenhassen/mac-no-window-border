@@ -485,6 +485,48 @@ case "agent-planted-apply":
     _ = instA.remove(pid: UInt64(pid), base: rep.base)
     mach_port_mod_refs(mach_task_self_, reply, MACH_PORT_RIGHT_RECEIVE, -1)
     exit(status == 1 ? 0 : 1)
+case "agent-outline":
+    // The window-outline op (3004) on one window over the planted channel: style (1 none, 2 gray,
+    // 3 black), hold so a test can capture the window, then style 0 (give it back), then remove the
+    // agent. args: <pid> <wid> <style> <hold seconds>. Exit 0 when the ACKs are applied then restored.
+    guard args.count > 5, let wid = UInt64(args[3]), let style = UInt64(args[4]), let hold = UInt32(args[5]) else {
+        fail("agent-outline wants <pid> <wid> <style 1-3> <hold seconds>")
+    }
+    let instO = AgentInstaller(task: task)
+    let io = instO.install(pid: UInt64(pid), plantPort: true)
+    if let reason = io.failure { fail("agent-outline \(pid) refused: \(reason)") }
+    guard let repO = io.report, repO.ready == 1, repO.ctrlSend != 0 else { fail("agent-outline \(pid): not live") }
+    var replyO: mach_port_name_t = 0
+    guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &replyO) == KERN_SUCCESS else {
+        _ = instO.remove(pid: UInt64(pid), base: repO.base); fail("agent-outline: no reply port")
+    }
+    func sendOutline(_ value: UInt64) -> UInt64 {
+        var msg = [UInt8](repeating: 0, count: 64)
+        func m32(_ at: Int, _ v: UInt32) { for i in 0..<4 { msg[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
+        func m64(_ at: Int, _ v: UInt64) { for i in 0..<8 { msg[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
+        m32(0, 0x1413); m32(4, 64); m32(8, repO.ctrlSend); m32(12, replyO); m32(20, 3004)
+        m64(24, UInt64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))); m64(32, wid); m64(40, 4); m64(48, value); m64(56, 0)
+        let skr = msg.withUnsafeMutableBytes { b in
+            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                     64, 0, mach_port_name_t(MACH_PORT_NULL), 500, 0)
+        }
+        guard skr == KERN_SUCCESS else { print("agent-outline send kr=\(skr)"); return .max }
+        var ack = [UInt8](repeating: 0, count: 128)
+        let rkr = ack.withUnsafeMutableBytes { b in
+            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                     0, 128, replyO, 2000, 0)
+        }
+        guard rkr == KERN_SUCCESS else { print("agent-outline recv kr=\(rkr)"); return .max }
+        return ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
+    }
+    let first = sendOutline(style)
+    print("agent-outline \(pid) wid=\(wid) style=\(style) status=\(first)"); fflush(stdout)
+    sleep(hold)
+    let second = sendOutline(0)
+    print("agent-outline \(pid) wid=\(wid) style=0 status=\(second)"); fflush(stdout)
+    _ = instO.remove(pid: UInt64(pid), base: repO.base)
+    mach_port_mod_refs(mach_task_self_, replyO, MACH_PORT_RIGHT_RECEIVE, -1)
+    exit(first == 1 && second == 2 ? 0 : 1)
 case "agent-async":
     // Prove the async-adopt lifecycle for a backlogged target: a tiny stop budget forces the first
     // install to time out (the entry is enqueued but not yet run), BlobClient keeps the pages and

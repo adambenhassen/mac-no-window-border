@@ -6,4 +6,5 @@ tests/pxband
 tests/wbounds
 tests/plainrunloop
 tests/timerloop
+tests/rimprofile
 .DS_Store
