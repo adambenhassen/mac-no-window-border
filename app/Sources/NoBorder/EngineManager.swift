@@ -31,6 +31,24 @@ final class ButtonSetting {
     init(on: Bool) { hidden = on }
 }
 
+/// The Window outline choice, read by the scan loop every cycle (any thread).
+final class OutlineSetting {
+    private let lock = NSLock()
+    private var current: OutlineStyle?
+    var style: OutlineStyle? {
+        get { lock.lock(); defer { lock.unlock() }; return current }
+        set { lock.lock(); current = newValue; lock.unlock() }
+    }
+    init(_ style: OutlineStyle?) { current = style }
+
+    static func decode(_ raw: String?) -> OutlineStyle? {
+        switch raw { case "black": return .black; case "gray": return .gray; case "none": return .hidden; default: return nil }
+    }
+    static func encode(_ style: OutlineStyle?) -> String {
+        switch style { case .black: return "black"; case .gray: return "gray"; case .hidden: return "none"; case nil: return "system" }
+    }
+}
+
 @MainActor
 final class EngineManager: ObservableObject {
     @Published private(set) var status: EngineStatus = .off
@@ -39,11 +57,14 @@ final class EngineManager: ObservableObject {
     /// The menu's "Include Apple apps": Safari, Finder and Apple's other apps through the debug-attach
     /// route (`PlatformEntry`). Off by default; it costs each app it touches weaker code-signing.
     @Published private(set) var includeAppleApps: Bool
+    /// The menu's "Window outline": nil = System (untouched).
+    @Published private(set) var windowOutline: OutlineStyle?
     /// The menu's "Debug logging": every entry into an app, every agent op, every cycle's reason.
     @Published private(set) var debugLogging: Bool
 
     /// Shared with the scan loop, which reads it on its own queue every cycle.
     private let buttonSetting: ButtonSetting
+    private let outlineSetting: OutlineSetting
     private var loop: ScanLoop?
     /// The focus-change listener, alive while the loop is.
     private var activation: NSObjectProtocol?
@@ -75,6 +96,9 @@ final class EngineManager: ObservableObject {
         let buttons = UserDefaults.standard.bool(forKey: "hideButtons")
         hideButtons = buttons
         buttonSetting = ButtonSetting(on: buttons)
+        let outline = OutlineSetting.decode(UserDefaults.standard.string(forKey: "windowOutline"))
+        windowOutline = outline
+        outlineSetting = OutlineSetting(outline)
         let appleApps = UserDefaults.standard.bool(forKey: "includeAppleApps")
         includeAppleApps = appleApps
         PlatformEntry.isOn = appleApps   // before the loop's first scan
@@ -129,6 +153,15 @@ final class EngineManager: ObservableObject {
         if running { start() }
     }
 
+    /// Takes effect on the next scan: the loop reads it every cycle, re-sends a changed style, and
+    /// gives every outline back for System.
+    func setWindowOutline(_ style: OutlineStyle?) {
+        windowOutline = style
+        outlineSetting.style = style
+        UserDefaults.standard.set(OutlineSetting.encode(style), forKey: "windowOutline")
+        write("window outline \(OutlineSetting.encode(style))")
+    }
+
     /// Debug logging takes effect on the next line; the switch itself is a line, so the log says
     /// where the debug lines start and stop.
     func setDebugLogging(_ on: Bool) {
@@ -161,6 +194,7 @@ final class EngineManager: ObservableObject {
                                tracker: WindowTracker(),
                                engine: engine,
                                buttonsHidden: { [buttonSetting] in buttonSetting.isOn },
+                               outline: { [outlineSetting] in outlineSetting.style },
                                log: engineLog,
                                debug: { Diagnostics.debug($0) },
                                status: { [weak self] changed in

@@ -35,7 +35,11 @@
 - **Window buttons, optional:** a menu toggle hides the close/minimize/zoom buttons on maximized
   windows, and shows them again when it is turned off — including on a window that never left.
 - **Maximized windows only:** a window counts as maximized when it fills its screen's usable area
-  (below the menu bar, beside the Dock). Every other window keeps the normal macOS look.
+  (below the menu bar, beside the Dock). Every other window keeps the normal macOS look, unless
+  Window outline is set.
+- **Window outline, optional:** **Window outline** in the menu restyles the outline of every windowed
+  window — **Black**, **Dark gray** or **None** — keeping its shadow and rounded corners. **System**
+  (the default) leaves them alone.
 - **Reversible:** a window that stops being maximized gets back exactly what NoBorder changed. If
   its app is busy at that moment, NoBorder asks again on a later scan — a window is deferred,
   never dropped. Turning NoBorder off or quitting it does the same.
@@ -71,7 +75,7 @@ open /Applications/NoBorder.app
 ## Usage
 
 The menu bar icon shows the status, and has **Enabled**, **Hide window buttons**,
-**Include Apple apps**, **Launch at Login** and **Quit**. The buttons option takes effect on the
+**Include Apple apps**, **Window outline**, **Launch at Login** and **Quit**. The buttons option takes effect on the
 next scan (a quarter second) and is remembered between runs. The status line says how many windows NoBorder has changed.
 Turning it off, quitting, or the app being terminated restores the windows NoBorder changed. A
 window whose app is busy at that moment is left as it is and asked about again while NoBorder is
@@ -128,6 +132,11 @@ that app's own main thread — through a small agent it installs there once.
   `drawsDecorationView = NO` on the titlebar container removes the rim. Passing `YES` / `0` / `YES`
   puts each back. All three are ordinary AppKit calls, run where AppKit expects to be run: the app's
   main thread.
+- **Window outline.** The outline is two rims of the window's shadow: a black outer one and a faint
+  white inner one. For a windowed window NoBorder overrides `shadowParameters` in the app to return
+  AppKit's own shadow with those rims replaced (Black: outer at full strength, inner off; Dark gray:
+  outer at 45%; None: both off), then asks the window to apply it, so AppKit keeps applying it on
+  every later change. System puts AppKit's own shadow back.
 - **The resident agent.** The first time NoBorder needs to change a window of an app, it opens that
   app's task port (`task_for_pid`, which is why SIP must be off) and installs a small agent into it
   once: a message port on the app's own run loop. From then on, every change is a short message to
@@ -169,6 +178,9 @@ that app's own main thread — through a small agent it installs there once.
   stays to run them. A `kill -9` of NoBorder leaves them changed, and a later NoBorder does not know
   about them: reopen those windows once.
 - A hung app costs NoBorder one wait (up to 5 s). After that NoBorder sends it nothing that waits until it answers again, and checks back after 10 s, doubling to 5 min.
+- With **Window outline** set, every app with a visible window gets the agent (one install per app,
+  deferred while it is busy). With **Include Apple apps** also on, that is every Apple app with a
+  window too, Finder included.
 - Only AppKit windows change, including Chromium and Electron apps — and Apple's own apps with
   **Include Apple apps** on. Others keep their border.
 - Hot, always-busy apps may keep deferring the agent install; the window is deferred, never damaged.

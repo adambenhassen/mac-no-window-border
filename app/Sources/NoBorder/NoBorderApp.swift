@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import NoBorderEngine
 import NoBorderNative
 import ServiceManagement
 import SwiftUI
@@ -27,6 +28,10 @@ struct NoBorderApp: App {
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
 
+    /// The Window outline submenu, in order; System (nil) leaves windowed windows alone.
+    private static let outlineChoices: [(name: String, style: OutlineStyle?)] =
+        [("System", nil), ("Black", .black), ("Dark gray", .gray), ("None", .hidden)]
+
     var body: some Scene {
         MenuBarExtra("NoBorder", systemImage: "rectangle.dashed") {
             Text(engines.status.menuText)
@@ -40,6 +45,13 @@ struct NoBorderApp: App {
                 Text("Apple apps: not tested on this Mac")
             } else if engines.includeAppleApps {
                 Text("Apple apps stay less protected until they quit")
+            }
+            Menu("Window outline") {
+                ForEach(Self.outlineChoices, id: \.name) { choice in
+                    Button { engines.setWindowOutline(choice.style) } label: {
+                        Text(engines.windowOutline == choice.style ? "✓ \(choice.name)" : choice.name)
+                    }
+                }
             }
             Toggle("Launch at Login", isOn: Binding(get: { launchAtLogin }, set: setLaunchAtLogin))
             Toggle("Debug logging", isOn: Binding(get: { engines.debugLogging }, set: { engines.setDebugLogging($0) }))
