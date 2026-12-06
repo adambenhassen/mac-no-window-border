@@ -303,7 +303,9 @@ public enum AgentBlob {
     public static let rowDesiredGen = 24
     public static let rowDoneGen = 32
     public static let rowLastStatus = 40
-    public static let rowFlags = 48           // bit 0 occupied, 1 originals-captured, 2 decoration-known, 3 pending
+    /// bit 0 occupied, 1 originals-captured, 2 decoration-known, 3 pending, 4 override ensured;
+    /// values 32/64/128: standard button 0/1/2 hidden by NoBorder (given back when no longer asked).
+    public static let rowFlags = 48
     public static let rowObject = 56          // the mutated window's identity (kept, not chased)
     public static let rowOrigShadow = 64      // captured originals (getter read at FIRST apply)
     public static let rowOrigRadius = 72      // the Double's bits
@@ -2050,17 +2052,40 @@ private extension AgentBlob.Assembler {
         emit([Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
               Arc64.blr(16)])
         label("decoDone")
-        // buttons: per mask bit, setHidden: to 1 (apply) / the captured original (restore)
+        // Buttons. Hide a button when this apply asks for it (op 1, mask bit), and give back the ones
+        // NoBorder hid earlier and no longer asks to hide — on a restore (mask 0) and on an apply with
+        // the option off — to their captured originals. "Hidden by us" is rowFlags bit 32 << i, so a
+        // button the app hides itself is never touched. (Acting on the request's mask alone left every
+        // hidden button hidden after a restore or the option turned off: measured 2026-12-06.)
         for i in 0..<3 {
-            emit([Arc64.ldr(dst: 1, base: 31, offset: 104),
-                  Arc64.movz(dst: 3, value: UInt16(1 << i)),
-                  Arc64.udiv(dst: 2, lhs: 1, rhs: 3),
-                  Arc64.movz(dst: 4, value: 2),
-                  Arc64.udiv(dst: 5, lhs: 2, rhs: 4),
-                  Arc64.mul(dst: 5, lhs: 5, rhs: 4),
-                  Arc64.subReg(dst: 2, lhs: 2, rhs: 5),
-                  Arc64.cmpImm(src: 2, imm: 0)])
-            branch(.cond(0), "btn\(i)Done")   // b.eq: bit clear
+            let mine = 32 << i
+            // x6 = want (op 1 and mask bit i), x7 = had (hidden by us). Pure arithmetic from the frame
+            // and the row: run again after the calls below, which clobber both.
+            func decide(_ tag: String) {
+                emit([Arc64.ldr(dst: 1, base: 31, offset: 104),
+                      Arc64.movz(dst: 3, value: UInt16(1 << i)),
+                      Arc64.udiv(dst: 6, lhs: 1, rhs: 3),
+                      Arc64.movz(dst: 4, value: 2),
+                      Arc64.udiv(dst: 5, lhs: 6, rhs: 4),
+                      Arc64.mul(dst: 5, lhs: 5, rhs: 4),
+                      Arc64.subReg(dst: 6, lhs: 6, rhs: 5),
+                      Arc64.ldr(dst: 16, base: 31, offset: 96),
+                      Arc64.cmpImm(src: 16, imm: 1)])
+                branch(.cond(0), "btn\(i)Op1\(tag)")   // b.eq: an apply — the mask bit stands
+                emit([Arc64.movz(dst: 6, value: 0)])      // a restore never hides
+                label("btn\(i)Op1\(tag)")
+                emit([Arc64.ldr(dst: 3, base: 31, offset: 120),
+                      Arc64.ldr(dst: 1, base: 3, offset: AgentBlob.rowFlags),
+                      Arc64.movz(dst: 4, value: UInt16(mine)),
+                      Arc64.udiv(dst: 7, lhs: 1, rhs: 4),
+                      Arc64.movz(dst: 4, value: 2),
+                      Arc64.udiv(dst: 5, lhs: 7, rhs: 4),
+                      Arc64.mul(dst: 5, lhs: 5, rhs: 4),
+                      Arc64.subReg(dst: 7, lhs: 7, rhs: 5)])
+            }
+            decide("a")
+            emit([Arc64.addReg(dst: 8, lhs: 6, rhs: 7)])
+            branch(.cbz(src: 8, nonzero: false), "btn\(i)Done")   // neither asked nor ours: leave it
             emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
                   Arc64.ldr(dst: 0, base: 31, offset: 128),
                   Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selButtonSlot),
@@ -2077,19 +2102,29 @@ private extension AgentBlob.Assembler {
                   Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
                   Arc64.blr(16)])
             branch(.cbz(src: 0, nonzero: false), "btn\(i)Done")   // no setter — skip, never msgSend blind
+            decide("b")
+            branch(.cbz(src: 6, nonzero: false), "btn\(i)Give")
+            // Hide: mark it ours (once), setHidden:YES.
+            branch(.cbz(src: 7, nonzero: true), "btn\(i)Hide")   // already ours
+            emit([Arc64.ldr(dst: 3, base: 31, offset: 120),
+                  Arc64.ldr(dst: 1, base: 3, offset: AgentBlob.rowFlags),
+                  Arc64.addImmBytes(dst: 1, src: 1, imm: mine),
+                  Arc64.str(src: 1, base: 3, offset: AgentBlob.rowFlags)])
+            label("btn\(i)Hide")
+            emit([Arc64.movz(dst: 2, value: 1)])
+            branch(.plain, "btn\(i)Send")
+            // Give back (only reached when it is ours): unmark, setHidden: the captured original.
+            label("btn\(i)Give")
+            emit([Arc64.ldr(dst: 3, base: 31, offset: 120),
+                  Arc64.ldr(dst: 1, base: 3, offset: AgentBlob.rowFlags),
+                  Arc64.subImmBytes(dst: 1, src: 1, imm: mine),
+                  Arc64.str(src: 1, base: 3, offset: AgentBlob.rowFlags),
+                  Arc64.ldr(dst: 2, base: 3, offset: AgentBlob.rowOrigButton0 + 8 * i)])
+            label("btn\(i)Send")
             emit([Arc64.ldr(dst: 17, base: 31, offset: 64),
                   Arc64.ldr(dst: 0, base: 31, offset: 152),
                   Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selHiddenSlot),
-                  Arc64.ldr(dst: 16, base: 31, offset: 96),
-                  Arc64.cmpImm(src: 16, imm: 1)])
-            branch(.cond(0), "btn\(i)Hide")
-            emit([Arc64.ldr(dst: 3, base: 31, offset: 120),
-                  Arc64.ldr(dst: 2, base: 3, offset: AgentBlob.rowOrigButton0 + 8 * i)])
-            branch(.plain, "btn\(i)Send")
-            label("btn\(i)Hide")
-            emit([Arc64.movz(dst: 2, value: 1)])
-            label("btn\(i)Send")
-            emit([Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
+                  Arc64.ldr(dst: 16, base: 17, offset: tMsgSend),
                   Arc64.blr(16)])
             label("btn\(i)Done")
         }

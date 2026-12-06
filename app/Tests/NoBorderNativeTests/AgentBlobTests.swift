@@ -919,4 +919,18 @@ final class AgentBlobTests: XCTestCase {
         XCTAssertTrue(td.contains(Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.outlineClassCountSlot)))
         XCTAssertTrue(td.contains(Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.outlineOrigSlot)))
     }
+
+    /// Hide window buttons comes back: each button NoBorder hides is marked in rowFlags (32 << i),
+    /// and a request that no longer hides it — a restore, or an apply with the option off — unmarks
+    /// it and gives it its captured original. (The loop used to act on the request's mask alone, so
+    /// a restore, which carries mask 0, left every button hidden.)
+    func testHiddenButtonsAreMarkedAndGivenBack() {
+        let cb = AgentBlob.build(pid: 1).code
+        for i in 0..<3 {
+            XCTAssertTrue(cb.contains(Arc64.addImmBytes(dst: 1, src: 1, imm: 32 << i)), "button \(i) marked")
+            XCTAssertTrue(cb.contains(Arc64.subImmBytes(dst: 1, src: 1, imm: 32 << i)), "button \(i) unmarked")
+            XCTAssertTrue(cb.contains(Arc64.ldr(dst: 2, base: 3, offset: AgentBlob.rowOrigButton0 + 8 * i)),
+                          "button \(i) gets its original")
+        }
+    }
 }
