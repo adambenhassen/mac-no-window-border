@@ -30,6 +30,8 @@ public final class ScanLoop {
     /// The current "hide window buttons" option, read fresh every cycle: turning it off while a
     /// window stays maximized has to reach that window, and it is this closure that says so.
     public typealias ButtonsSetting = () -> Bool
+    /// The Window outline choice, read every cycle like the buttons option (nil = System).
+    public typealias OutlineSetting = () -> OutlineStyle?
 
     private let interval: TimeInterval
     private let now: Clock
@@ -37,6 +39,7 @@ public final class ScanLoop {
     private let tracker: WindowTracker
     private let engine: ChangeEngine
     private let buttonsHidden: ButtonsSetting
+    private let outline: OutlineSetting
     private let emit: Log
     /// Lines for the app's debug logging: why each cycle asked for what it asked, and what the key
     /// reads answered. The closure decides whether they are written.
@@ -84,6 +87,7 @@ public final class ScanLoop {
                 tracker: WindowTracker = WindowTracker(),
                 engine: ChangeEngine,
                 buttonsHidden: @escaping ButtonsSetting = { false },
+                outline: @escaping OutlineSetting = { nil },
                 keyReadInterval: TimeInterval = 2.0,
                 reassertInterval: TimeInterval = 2.0,
                 heartbeatInterval: TimeInterval = 600,
@@ -99,6 +103,7 @@ public final class ScanLoop {
         self.tracker = tracker
         self.engine = engine
         self.buttonsHidden = buttonsHidden
+        self.outline = outline
         self.emit = log
         self.debug = debug
         self.status = status
@@ -131,6 +136,9 @@ public final class ScanLoop {
         queue.sync {
             guard !stopped else { return }
             stopped = true
+            for (pid, wids) in tracker.restoreAllOutlines().sorted(by: { $0.key < $1.key }) {
+                engine.outline(pid: pid, windows: wids, style: nil)
+            }
             for (pid, wids) in tracker.restoreAll(at: now()).sorted(by: { $0.key < $1.key }) {
                 engine.restore(pid: pid, windows: wids)
             }
@@ -223,6 +231,7 @@ public final class ScanLoop {
     private func cycle(isUserKick: Bool = false) {
         let at = now()
         let hidden = buttonsHidden()
+        let style = outline()
         let windows = scan()
         // A floored re-assert asks for every applied window's change again with no key read: a
         // silent re-decoration (iTerm rebuilding its tab-bar titlebar on a tab open, 2026-10-21) is
@@ -256,10 +265,12 @@ public final class ScanLoop {
         // floored re-assert (`reassert`) serves every applied window the same way, bar a surrender.
         let decision = tracker.update(windows: windows, at: at, buttonsHidden: hidden,
                                       keyStates: keyStates, transitionsAreUser: isUserKick,
-                                      reassert: doReassert)
-        if !decision.restore.isEmpty || !decision.apply.isEmpty {
+                                      reassert: doReassert, outlineStyle: style)
+        if !decision.restore.isEmpty || !decision.apply.isEmpty || !decision.outline.isEmpty
+            || !decision.unoutline.isEmpty {
             let reason = isUserKick ? "focus" : doReassert ? "reassert" : "scan"
-            let asks = [("restore", decision.restore), ("apply", decision.apply)]
+            let asks = [("restore", decision.restore), ("unoutline", decision.unoutline),
+                        ("apply", decision.apply), ("outline", decision.outline)]
                 .filter { !$0.1.isEmpty }
                 .map { "\($0.0) \(Self.batch($0.1))" }
             debug("cycle \(reason): " + asks.joined(separator: "; "))
@@ -272,9 +283,21 @@ public final class ScanLoop {
             if !deferred.isEmpty { tracker.undoRestore(deferred, of: pid, buttonsHidden: hidden) }
             noteOutcome(pid, asked: wids.count, deferred: deferred.count, restoring: true)
         }
+        for (pid, wids) in decision.unoutline.sorted(by: { $0.key < $1.key }) {
+            refusedNow.removeAll()
+            let deferred = engine.outline(pid: pid, windows: wids, style: nil)
+            if !deferred.isEmpty { tracker.undoRestore(deferred, of: pid, buttonsHidden: hidden) }
+            noteOutcome(pid, asked: wids.count, deferred: deferred.count, restoring: true)
+        }
         for (pid, wids) in decision.apply.sorted(by: { $0.key < $1.key }) {
             refusedNow.removeAll()
             let deferred = engine.apply(pid: pid, windows: wids, buttonsHidden: hidden)
+            if !deferred.isEmpty { tracker.undoApply(deferred) }
+            noteOutcome(pid, asked: wids.count, deferred: deferred.count, restoring: false)
+        }
+        for (pid, wids) in decision.outline.sorted(by: { $0.key < $1.key }) {
+            refusedNow.removeAll()
+            let deferred = engine.outline(pid: pid, windows: wids, style: style)
             if !deferred.isEmpty { tracker.undoApply(deferred) }
             noteOutcome(pid, asked: wids.count, deferred: deferred.count, restoring: false)
         }

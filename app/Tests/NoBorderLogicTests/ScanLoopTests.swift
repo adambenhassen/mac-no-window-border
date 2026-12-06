@@ -30,6 +30,8 @@ final class ScanLoopTests: XCTestCase {
             let windows: [UInt32]
             let restoring: Bool
             var buttonsHidden = false
+            var outline: OutlineStyle? = nil
+            var outlining = false
         }
 
         var calls: [Call] = []
@@ -62,6 +64,14 @@ final class ScanLoopTests: XCTestCase {
 
         @discardableResult
         func restore(pid: pid_t, windows: [UInt32]) -> [UInt32] { change(pid: pid, windows: windows, restoring: true) }
+
+        @discardableResult
+        func outline(pid: pid_t, windows: [UInt32], style: OutlineStyle?) -> [UInt32] {
+            enter()
+            calls.append(Call(pid: pid, windows: windows, restoring: style == nil, outline: style, outlining: true))
+            leave()
+            return windows.filter { deferred.contains($0) }
+        }
 
         func keyWindows(pid: pid_t, windows: [UInt32]) -> [UInt32: Bool] {
             enter()
@@ -589,5 +599,18 @@ final class ScanLoopTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.3)
         loop.stop()
         XCTAssertGreaterThan(scan.calls, before + 3, "the timer scans by itself")
+    }
+
+    func testWindowedWindowsAreOutlinedAndGivenBackAtQuit() {
+        var t: TimeInterval = 0
+        let engine = FakeEngine(log: { _ in })
+        let loop = ScanLoop(now: { t }, scan: { [ScannedWindow(wid: 7, pid: 42, maximized: false)] },
+                            engine: engine, outline: { .black }, log: { _ in })
+        loop.step(); t = 0.6; loop.step()
+        XCTAssertEqual(engine.calls.last, FakeEngine.Call(pid: 42, windows: [7], restoring: false,
+                                                          outline: .black, outlining: true))
+        loop.stop()
+        XCTAssertTrue(engine.calls.contains(FakeEngine.Call(pid: 42, windows: [7], restoring: true,
+                                                             outline: nil, outlining: true)))
     }
 }

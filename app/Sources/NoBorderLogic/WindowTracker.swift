@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import NoBorderEngine
 
 /// A window the scan found, reduced to what the tracker decides with: where it is, whose it is, and
 /// whether it fills its screen's usable area. The shadow state is not here: the native path never
@@ -25,11 +26,18 @@ public struct TrackerDecision: Equatable {
     /// Windows whose undo budget just ran out: the tracker stops asking for them, and the caller
     /// says so — once, because a window crosses that line exactly once per stay.
     public var gaveUp: [pid_t: [UInt32]]
+    /// Windowed windows whose outline is to be restyled (the style is the update's), and outlined
+    /// windows whose outline is to be given back.
+    public var outline: [pid_t: [UInt32]]
+    public var unoutline: [pid_t: [UInt32]]
 
-    public init(apply: [pid_t: [UInt32]] = [:], restore: [pid_t: [UInt32]] = [:], gaveUp: [pid_t: [UInt32]] = [:]) {
+    public init(apply: [pid_t: [UInt32]] = [:], restore: [pid_t: [UInt32]] = [:], gaveUp: [pid_t: [UInt32]] = [:],
+                outline: [pid_t: [UInt32]] = [:], unoutline: [pid_t: [UInt32]] = [:]) {
         self.apply = apply
         self.restore = restore
         self.gaveUp = gaveUp
+        self.outline = outline
+        self.unoutline = unoutline
     }
 }
 
@@ -70,6 +78,8 @@ public final class WindowTracker {
         /// The buttons state we asked the engine for. The option can change while a window stays
         /// maximized, and this is what says the window needs asking again.
         var buttonsHidden: Bool
+        /// The outline style asked for a windowed window; nil for the full change of a maximized one.
+        var outline: OutlineStyle? = nil
         /// The key state of the window's last read, `nil` before the first: the transition from
         /// this to the next read is the event that puts the app's drawing back.
         var lastKey: Bool?
@@ -86,7 +96,11 @@ public final class WindowTracker {
     private var applied: [UInt32: AppliedRecord] = [:]
 
     /// wid -> (the state it has to keep for the settle to end, the moment it started keeping it).
-    private var pending: [UInt32: (state: Bool, since: TimeInterval)] = [:]
+    private enum Mode { case none, full, outline }
+    private var pending: [UInt32: (mode: Mode, since: TimeInterval)] = [:]
+
+    /// Records the last `update` removed, so a deferred outline removal can be put back as it was.
+    private var removedFrom: [UInt32: AppliedRecord] = [:]
 
     /// Windows the last `update` applied for the first time. A first apply the engine did not run
     /// changed nothing; a re-apply (kick, re-assert, option) of a window already ours did not undo
@@ -111,7 +125,8 @@ public final class WindowTracker {
     /// about what the user can see right now, and a read is one stop in a live app.
     public func appliedWindows(in windows: [ScannedWindow]) -> [pid_t: [UInt32]] {
         var grouped: [pid_t: [UInt32]] = [:]
-        for window in windows where applied[window.wid] != nil {
+        // Key reads are the full change's business: an outline is applied by AppKit itself.
+        for window in windows where applied[window.wid].map({ $0.outline == nil }) == true {
             grouped[applied[window.wid]!.pid, default: []].append(window.wid)
         }
         for (pid, wids) in grouped { grouped[pid] = wids.sorted() }
@@ -142,6 +157,11 @@ public final class WindowTracker {
     /// outcome, which the Phase 2 spec says must not exist; the next scan asks again.
     public func undoRestore(_ windows: [UInt32], of pid: pid_t, buttonsHidden: Bool = false) {
         for wid in windows {
+            if let before = removedFrom[wid], before.outline != nil {   // a deferred outline removal
+                applied[wid] = before
+                pending.removeValue(forKey: wid)
+                continue
+            }
             applied[wid] = AppliedRecord(pid: pid, buttonsHidden: buttonsHidden)
             pending.removeValue(forKey: wid)
         }
@@ -176,15 +196,28 @@ public final class WindowTracker {
     /// left alone, not reignited.
     public func update(windows: [ScannedWindow], at now: TimeInterval, buttonsHidden: Bool = false,
                        keyStates: [UInt32: Bool] = [:], transitionsAreUser: Bool = false,
-                       reassert: Bool = false)
+                       reassert: Bool = false, outlineStyle: OutlineStyle? = nil)
                        -> TrackerDecision {
         var decision = TrackerDecision()
         var seen: Set<UInt32> = []
         freshApplies.removeAll()
         reappliedFrom.removeAll()
+        removedFrom.removeAll()
         for window in windows {
             seen.insert(window.wid)
-            if window.maximized, var record = applied[window.wid] {
+            let desired: Mode = window.maximized ? .full : outlineStyle != nil ? .outline : .none
+            if desired == .outline, var record = applied[window.wid], record.outline != nil {
+                // AppKit keeps applying our spec through the override: only a style change asks.
+                pending.removeValue(forKey: window.wid)
+                if record.outline != outlineStyle {
+                    reappliedFrom[window.wid] = record
+                    record.outline = outlineStyle
+                    applied[window.wid] = record
+                    decision.outline[window.pid, default: []].append(window.wid)
+                }
+                continue
+            }
+            if window.maximized, var record = applied[window.wid], record.outline == nil {
                 reappliedFrom[window.wid] = record
                 // A user focus kick re-asserts the window unconditionally. The user just switched
                 // apps; the app repaints its decorations around that, and the repaint can land
@@ -264,33 +297,45 @@ public final class WindowTracker {
                 decision.apply[window.pid, default: []].append(window.wid)
                 continue
             }
-            let isOurs = applied[window.wid] != nil
-            if window.maximized == isOurs {
-                // Nothing to do: un-maximized and not ours, or maximized and already changed. A
-                // settle that has come to rest in a state needing nothing is over.
+            let current: Mode = applied[window.wid].map { $0.outline == nil ? .full : .outline } ?? .none
+            if desired == current {
+                // Nothing to do: the window is as asked. A settle that has come to rest in a state
+                // needing nothing is over.
                 pending.removeValue(forKey: window.wid)
                 continue
             }
-            guard let waiting = pending[window.wid] else {
-                pending[window.wid] = (window.maximized, now)
+            guard let waiting = pending[window.wid], waiting.mode == desired else {
+                // A new want, or it turned back before the settle ended: the clock starts again, so a
+                // window the user is dragging is never changed mid-drag.
+                pending[window.wid] = (desired, now)
                 continue
             }
-            if waiting.state != window.maximized {
-                // It turned back before the settle ended: the clock starts again, so a window the
-                // user is dragging is never changed mid-drag.
-                pending[window.wid] = (window.maximized, now)
-                continue
-            }
-            let settle = window.maximized ? applySettle : restoreSettle
+            let settle = desired == .none ? restoreSettle : applySettle
             if now - waiting.since < settle { continue }
             pending.removeValue(forKey: window.wid)
-            if window.maximized {
+            let previous = applied[window.wid]
+            switch desired {
+            case .full:
                 applied[window.wid] = AppliedRecord(pid: window.pid, buttonsHidden: buttonsHidden)
-                freshApplies.insert(window.wid)
+                if let previous { reappliedFrom[window.wid] = previous } else { freshApplies.insert(window.wid) }
                 decision.apply[window.pid, default: []].append(window.wid)
-            } else {
-                let owner = applied.removeValue(forKey: window.wid)!.pid
-                decision.restore[owner, default: []].append(window.wid)
+            case .outline:
+                // Full → outline: the full change is given back first (ScanLoop restores before it
+                // outlines), so `shadowParameters` matters again.
+                if let previous, previous.outline == nil {
+                    decision.restore[previous.pid, default: []].append(window.wid)
+                }
+                applied[window.wid] = AppliedRecord(pid: window.pid, buttonsHidden: false, outline: outlineStyle)
+                if let previous { reappliedFrom[window.wid] = previous } else { freshApplies.insert(window.wid) }
+                decision.outline[window.pid, default: []].append(window.wid)
+            case .none:
+                let record = applied.removeValue(forKey: window.wid)!
+                removedFrom[window.wid] = record
+                if record.outline == nil {
+                    decision.restore[record.pid, default: []].append(window.wid)
+                } else {
+                    decision.unoutline[record.pid, default: []].append(window.wid)
+                }
             }
         }
 
@@ -316,6 +361,18 @@ public final class WindowTracker {
     /// very likely still showing the change, and the app being gone is the engine's problem, not a
     /// reason to forget we changed it. `now` is the moment of stopping, kept in the signature the
     /// loop calls with; a restore-all is immediate and settles nothing.
+    /// Quit, first half: every outlined window by owner, forgotten — `restoreAll` then gives back the
+    /// full changes. Separate because an outline goes back by its own op.
+    public func restoreAllOutlines() -> [pid_t: [UInt32]] {
+        var out: [pid_t: [UInt32]] = [:]
+        for (wid, record) in applied where record.outline != nil {
+            out[record.pid, default: []].append(wid)
+            applied.removeValue(forKey: wid)
+        }
+        for (pid, wids) in out { out[pid] = wids.sorted() }
+        return out
+    }
+
     public func restoreAll(at now: TimeInterval) -> [pid_t: [UInt32]] {
         var restored: [pid_t: [UInt32]] = [:]
         for (wid, record) in applied {

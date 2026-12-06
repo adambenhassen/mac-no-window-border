@@ -6,6 +6,15 @@ import Darwin
 /// that app's main thread: a batch is applied as one call script, so a window is never half-changed
 /// by a batch that stops halfway. Nothing here returns a result — the caller is a timer, and what it
 /// can do about a target it cannot reach is try again on the next scan.
+/// The windowed-window outline styles (the menu's None / Dark gray / Black; System is nil). The raw
+/// value is the agent op's style word: 0 takes the outline back. The menu's "None" is `hidden`: a case
+/// named `none` would read as `Optional.none` (System) wherever the style is optional.
+public enum OutlineStyle: UInt64, CaseIterable {
+    case hidden = 1
+    case gray = 2
+    case black = 3
+}
+
 public protocol ChangeEngine: AnyObject {
     /// Make these windows of one process show the change, in one stop.
     ///
@@ -27,6 +36,11 @@ public protocol ChangeEngine: AnyObject {
     /// Put these windows of one process back, in one stop. Same contract as `apply`.
     @discardableResult
     func restore(pid: pid_t, windows: [UInt32]) -> [UInt32]
+
+    /// Restyle (or, with nil, give back) the outline of windowed windows. Returns the windows to ask
+    /// about again, as `apply` does.
+    @discardableResult
+    func outline(pid: pid_t, windows: [UInt32], style: OutlineStyle?) -> [UInt32]
 
     /// What these windows of one process answer to the app's own `isKeyWindow`, per window. The key
     /// state is not the border: it is the event that puts the border back. Apps repaint their
@@ -52,4 +66,8 @@ public protocol ChangeEngine: AnyObject {
 
 extension ChangeEngine {
     public var summary: String { "" }
+
+    /// An engine without the resident agent cannot restyle outlines: nothing to do, nothing handed back.
+    @discardableResult
+    public func outline(pid: pid_t, windows: [UInt32], style: OutlineStyle?) -> [UInt32] { [] }
 }

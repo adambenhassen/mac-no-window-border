@@ -32,6 +32,11 @@ final class LoggingEngine: ChangeEngine {
         emit("RESTORE \(pid) \(windows) deferred=\(again)")
         return again
     }
+    func outline(pid: pid_t, windows: [UInt32], style: OutlineStyle?) -> [UInt32] {
+        let again = inner.outline(pid: pid, windows: windows, style: style)
+        emit("OUTLINE \(style.map { "\($0)" } ?? "off") \(pid) \(windows) deferred=\(again)")
+        return again
+    }
     func keyWindows(pid: pid_t, windows: [UInt32]) -> [UInt32: Bool] {
         emit("KEYREAD \(pid) \(windows)")
         return inner.keyWindows(pid: pid, windows: windows)

@@ -398,4 +398,72 @@ final class WindowTrackerTests: XCTestCase {
         XCTAssertEqual(tracker.update(windows: [window(maximized: false)], at: 2.25).restore, [pid: [1]],
                        "the configured restore settle is 0.25 s")
     }
+
+    // MARK: windowed outline
+
+    private func windowed(_ wid: UInt32, _ pid: pid_t = 500) -> ScannedWindow {
+        ScannedWindow(wid: wid, pid: pid, maximized: false)
+    }
+
+    func testWindowedWindowIsOutlinedAfterSettleAndGivenBackWhenStyleOff() {
+        let t = WindowTracker()
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 0, outlineStyle: .black), TrackerDecision())
+        let d = t.update(windows: [windowed(1)], at: 0.6, outlineStyle: .black)
+        XCTAssertEqual(d.outline, [500: [1]])
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 1.0, outlineStyle: .black), TrackerDecision(),
+                       "an outlined window is left alone while the style holds")
+        _ = t.update(windows: [windowed(1)], at: 2.0, outlineStyle: nil)
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 2.6, outlineStyle: nil).unoutline, [500: [1]])
+    }
+
+    func testStyleChangeResendsAtOnce() {
+        let t = WindowTracker()
+        _ = t.update(windows: [windowed(1)], at: 0, outlineStyle: .black)
+        _ = t.update(windows: [windowed(1)], at: 0.6, outlineStyle: .black)
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 0.7, outlineStyle: .gray).outline, [500: [1]])
+    }
+
+    func testMaximizeTakesFullAndUnmaximizeGoesBackToOutline() {
+        let t = WindowTracker()
+        _ = t.update(windows: [windowed(1)], at: 0, outlineStyle: .hidden)
+        _ = t.update(windows: [windowed(1)], at: 0.6, outlineStyle: .hidden)
+        let max = ScannedWindow(wid: 1, pid: 500, maximized: true)
+        _ = t.update(windows: [max], at: 1.0, outlineStyle: .hidden)
+        XCTAssertEqual(t.update(windows: [max], at: 1.6, outlineStyle: .hidden).apply, [500: [1]])
+        _ = t.update(windows: [windowed(1)], at: 2.0, outlineStyle: .hidden)
+        let back = t.update(windows: [windowed(1)], at: 2.6, outlineStyle: .hidden)
+        XCTAssertEqual(back.restore, [500: [1]], "the full change goes first")
+        XCTAssertEqual(back.outline, [500: [1]])
+    }
+
+    func testKeyReadsSkipOutlinedWindows() {
+        let t = WindowTracker()
+        _ = t.update(windows: [windowed(1)], at: 0, outlineStyle: .black)
+        _ = t.update(windows: [windowed(1)], at: 0.6, outlineStyle: .black)
+        XCTAssertEqual(t.appliedWindows(in: [windowed(1)]), [:])
+    }
+
+    func testDeferredOutlineIsAskedAgainAndDeferredRemovalPutBack() {
+        let t = WindowTracker()
+        _ = t.update(windows: [windowed(1)], at: 0, outlineStyle: .black)
+        _ = t.update(windows: [windowed(1)], at: 0.6, outlineStyle: .black)
+        t.undoApply([1])
+        _ = t.update(windows: [windowed(1)], at: 0.7, outlineStyle: .black)
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 1.3, outlineStyle: .black).outline, [500: [1]])
+        _ = t.update(windows: [windowed(1)], at: 2.0, outlineStyle: nil)
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 2.6, outlineStyle: nil).unoutline, [500: [1]])
+        t.undoRestore([1], of: 500)
+        _ = t.update(windows: [windowed(1)], at: 2.7, outlineStyle: nil)
+        XCTAssertEqual(t.update(windows: [windowed(1)], at: 3.3, outlineStyle: nil).unoutline, [500: [1]],
+                       "a deferred removal is an outline again, asked again")
+    }
+
+    func testQuitGivesOutlinesBackSeparately() {
+        let t = WindowTracker()
+        let max = ScannedWindow(wid: 2, pid: 500, maximized: true)
+        _ = t.update(windows: [windowed(1), max], at: 0, outlineStyle: .gray)
+        _ = t.update(windows: [windowed(1), max], at: 0.6, outlineStyle: .gray)
+        XCTAssertEqual(t.restoreAllOutlines(), [500: [1]])
+        XCTAssertEqual(t.restoreAll(at: 1), [500: [2]])
+    }
 }
