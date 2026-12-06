@@ -527,6 +527,53 @@ case "agent-outline":
     _ = instO.remove(pid: UInt64(pid), base: repO.base)
     mach_port_mod_refs(mach_task_self_, replyO, MACH_PORT_RIGHT_RECEIVE, -1)
     exit(first == 1 && second == 2 ? 0 : 1)
+case "agent-buttons":
+    // Hide-window-buttons round trip on one window over the planted channel, sent the way
+    // AgentEngine sends it: apply (3001) with buttons 7, hold, restore (3002) with buttons 0, hold,
+    // then remove the agent. A test captures during each hold. args: <pid> <wid> <hold seconds>.
+    // Prints both ACK statuses; exit 0 when they are applied (1) then restored (2).
+    guard args.count > 4, let wid = UInt64(args[3]), let hold = UInt32(args[4]) else {
+        fail("agent-buttons wants <pid> <wid> <hold seconds>")
+    }
+    let instB = AgentInstaller(task: task)
+    let ib = instB.install(pid: UInt64(pid), plantPort: true)
+    if let reason = ib.failure { fail("agent-buttons \(pid) refused: \(reason)") }
+    guard let repB = ib.report, repB.ready == 1, repB.ctrlSend != 0 else { fail("agent-buttons \(pid): not live") }
+    var replyB: mach_port_name_t = 0
+    guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &replyB) == KERN_SUCCESS else {
+        _ = instB.remove(pid: UInt64(pid), base: repB.base); fail("agent-buttons: no reply port")
+    }
+    func sendOp(_ id: UInt32, mode: UInt64, buttons: UInt64) -> UInt64 {
+        var msg = [UInt8](repeating: 0, count: 64)
+        func m32(_ at: Int, _ v: UInt32) { for i in 0..<4 { msg[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
+        func m64(_ at: Int, _ v: UInt64) { for i in 0..<8 { msg[at + i] = UInt8((v >> (8 * i)) & 0xff) } }
+        m32(0, 0x1413); m32(4, 64); m32(8, repB.ctrlSend); m32(12, replyB); m32(20, id)
+        m64(24, UInt64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))); m64(32, wid); m64(40, mode); m64(48, buttons); m64(56, 0)
+        let skr = msg.withUnsafeMutableBytes { b in
+            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
+                     64, 0, mach_port_name_t(MACH_PORT_NULL), 500, 0)
+        }
+        guard skr == KERN_SUCCESS else { print("agent-buttons send kr=\(skr)"); return .max }
+        var ack = [UInt8](repeating: 0, count: 128)
+        let rkr = ack.withUnsafeMutableBytes { b in
+            mach_msg(b.bindMemory(to: mach_msg_header_t.self).baseAddress!, MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                     0, 128, replyB, 2000, 0)
+        }
+        guard rkr == KERN_SUCCESS else { print("agent-buttons recv kr=\(rkr)"); return .max }
+        return ack.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: UInt64.self) }
+    }
+    let applied = sendOp(3001, mode: 1, buttons: 7)
+    print("agent-buttons \(pid) wid=\(wid) apply status=\(applied)"); fflush(stdout)
+    sleep(hold)
+    // NOBORDER_BUTTONS_OFF=1: the option turned off while the window stays maximized — an apply
+    // with buttons 0 (what the tracker re-sends) instead of a restore.
+    let optionOff = ProcessInfo.processInfo.environment["NOBORDER_BUTTONS_OFF"] == "1"
+    let restored = optionOff ? sendOp(3001, mode: 1, buttons: 0) : sendOp(3002, mode: 2, buttons: 0)
+    print("agent-buttons \(pid) wid=\(wid) \(optionOff ? "apply-0" : "restore") status=\(restored)"); fflush(stdout)
+    sleep(hold)
+    _ = instB.remove(pid: UInt64(pid), base: repB.base)
+    mach_port_mod_refs(mach_task_self_, replyB, MACH_PORT_RIGHT_RECEIVE, -1)
+    exit(applied == 1 && restored == (optionOff ? 1 : 2) ? 0 : 1)
 case "agent-async":
     // Prove the async-adopt lifecycle for a backlogged target: a tiny stop budget forces the first
     // install to time out (the entry is enqueued but not yet run), BlobClient keeps the pages and

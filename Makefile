@@ -49,7 +49,7 @@ test:
 	tests/silence.sh
 	tests/focus.sh
 
-testtools: tests/hostapp tests/winpixels tests/pxband tests/wbounds tests/plainrunloop tests/rimprofile
+testtools: tests/hostapp tests/winpixels tests/pxband tests/wbounds tests/plainrunloop tests/rimprofile tests/btnpixels
 
 tests/hostapp: tests/hostapp.swift
 	swiftc -O -o $@ $<
@@ -67,6 +67,10 @@ tests/wbounds: tests/wbounds.m
 
 # A window capture's outline rims and shadow, read across its left edge: the outline check (tests/outline.sh).
 tests/rimprofile: tests/rimprofile.swift
+	swiftc -O -o $@ $<
+
+# A window capture's standard buttons, counted in pixels: the buttons check (tests/buttons.sh).
+tests/btnpixels: tests/btnpixels.swift
 	swiftc -O -o $@ $<
 
 # A main run loop with no AppKit: the target the native engine must refuse.

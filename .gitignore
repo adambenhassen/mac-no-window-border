@@ -7,4 +7,5 @@ tests/wbounds
 tests/plainrunloop
 tests/timerloop
 tests/rimprofile
+tests/btnpixels
 .DS_Store
