@@ -342,6 +342,7 @@
     <h2>Requirements</h2>
     <ul>
       <li><strong>System Integrity Protection disabled.</strong> NoBorder changes windows from inside your apps, which means opening their task ports as your normal user, and SIP forbids that. Disabling SIP weakens macOS security; read <a href="https://developer.apple.com/documentation/security/disabling-and-enabling-system-integrity-protection">Apple's guide</a> before you do it.</li>
+      <li><strong>Apple apps are opt-in.</strong> Safari, Finder and Apple's other apps change only with <em>Include Apple apps</em> on (tested Macs only). NoBorder then attaches to each briefly like a debugger, which leaves that app with weaker code-signing protection until it quits.</li>
       <li><strong>macOS 14 or later.</strong> Tested on macOS 15.</li>
     </ul>
   </section>

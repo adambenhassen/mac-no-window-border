@@ -36,6 +36,9 @@ final class EngineManager: ObservableObject {
     @Published private(set) var status: EngineStatus = .off
     @Published private(set) var enabled: Bool
     @Published private(set) var hideButtons: Bool
+    /// The menu's "Include Apple apps": Safari, Finder and Apple's other apps through the debug-attach
+    /// route (`PlatformEntry`). Off by default; it costs each app it touches weaker code-signing.
+    @Published private(set) var includeAppleApps: Bool
     /// The menu's "Debug logging": every entry into an app, every agent op, every cycle's reason.
     @Published private(set) var debugLogging: Bool
 
@@ -72,6 +75,9 @@ final class EngineManager: ObservableObject {
         let buttons = UserDefaults.standard.bool(forKey: "hideButtons")
         hideButtons = buttons
         buttonSetting = ButtonSetting(on: buttons)
+        let appleApps = UserDefaults.standard.bool(forKey: "includeAppleApps")
+        includeAppleApps = appleApps
+        PlatformEntry.isOn = appleApps   // before the loop's first scan
         debugLogging = UserDefaults.standard.bool(forKey: "debugLogging")
         Diagnostics.isDebugOn = debugLogging
         // The native engine's own lines (warnings; debug lines while debug logging is on) land in
@@ -107,6 +113,20 @@ final class EngineManager: ObservableObject {
         hideButtons = on
         buttonSetting.isOn = on
         UserDefaults.standard.set(on, forKey: "hideButtons")
+    }
+
+    /// Restarts a running loop around the change: the stop removes every agent (Apple apps' while the
+    /// route is still allowed) and puts the windows back; the start scans with the new setting and
+    /// fresh refusals. Rarely toggled, so a full restart beats tracking which agents are Apple apps'.
+    func setIncludeAppleApps(_ on: Bool) {
+        guard on != includeAppleApps else { return }
+        let running = loop != nil
+        if running { stop() }
+        includeAppleApps = on
+        PlatformEntry.isOn = on
+        UserDefaults.standard.set(on, forKey: "includeAppleApps")
+        write("include Apple apps \(on ? "on" : "off")")
+        if running { start() }
     }
 
     /// Debug logging takes effect on the next line; the switch itself is a line, so the log says

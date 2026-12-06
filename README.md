@@ -71,11 +71,17 @@ open /Applications/NoBorder.app
 ## Usage
 
 The menu bar icon shows the status, and has **Enabled**, **Hide window buttons**,
-**Launch at Login** and **Quit**. The buttons option takes effect on the next scan (a quarter
-second) and is remembered between runs. The status line says how many windows NoBorder has changed.
+**Include Apple apps**, **Launch at Login** and **Quit**. The buttons option takes effect on the
+next scan (a quarter second) and is remembered between runs. The status line says how many windows NoBorder has changed.
 Turning it off, quitting, or the app being terminated restores the windows NoBorder changed. A
 window whose app is busy at that moment is left as it is and asked about again while NoBorder is
 running.
+
+**Include Apple apps** (off by default) extends NoBorder to Apple's own apps — Safari, Finder,
+Mail, Notes and others. macOS protects those more strictly, so NoBorder briefly attaches to each one
+the way a debugger does to install its agent. That attach leaves the app with weaker code-signing
+protection until it quits, and while it is on, a fault in NoBorder's code inside an Apple app crashes
+that app instead of being caught. The option is enabled only on Macs it was tested on (M1 family).
 
 Logs: `~/Library/Logs/macos-no-window-border.log`. A new file starts each day and past 5 MiB; older
 ones are kept as `macos-no-window-border.<start time>.log.gz` (read them with `zgrep`/`zcat`) for
@@ -142,6 +148,13 @@ that app's own main thread — through a small agent it installs there once.
   changed back and removes the agents it installed. An app that is not answering (hung) gets its restores queued instead and keeps its agent, which runs them when the app recovers; a later NoBorder reuses that agent (sandboxed apps excepted).
 - **Signing:** the app is signed with `com.apple.security.cs.debugger`, which is what lets it use
   `task_for_pid`. That, plus SIP being off, is the whole privilege it needs.
+- **Apple apps (opt-in).** XNU kills any process that rewrites an Apple app's thread registers
+  unless the app is being debugged, and pointer authentication blocks redirecting its PC. With
+  **Include Apple apps** on, NoBorder attaches with `PT_ATTACHEXC` (the app is then marked
+  `CS_DEBUGGED` until it quits), and in the attach stop — while the app's other threads are
+  suspended — replaces the `ret` after the main thread's system call with a branch into the agent's
+  entry, detaches, and sets one register. The entry waits until the original `ret` is back, queues
+  the install on the main queue, and returns. The app is attached for about 0.2 ms.
 
 ### Costs and limits
 
@@ -156,10 +169,16 @@ that app's own main thread — through a small agent it installs there once.
   stays to run them. A `kill -9` of NoBorder leaves them changed, and a later NoBorder does not know
   about them: reopen those windows once.
 - A hung app costs NoBorder one wait (up to 5 s). After that NoBorder sends it nothing that waits until it answers again, and checks back after 10 s, doubling to 5 min.
-- Only AppKit windows change, including Chromium and Electron apps. Others keep their border.
+- Only AppKit windows change, including Chromium and Electron apps — and Apple's own apps with
+  **Include Apple apps** on. Others keep their border.
 - Hot, always-busy apps may keep deferring the agent install; the window is deferred, never damaged.
 - Uses private AppKit APIs. If a macOS update removes one, that step is skipped and the app is not
-  touched — a window can end up with square corners and a rim, never with a crashed app.
+  touched — a window can end up with square corners and a rim, never with a crashed app (Apple apps
+  excepted, below).
+- **Apple apps (Include Apple apps on):** each one NoBorder enters keeps weaker code-signing until it
+  quits (Finder: until logout). There is no fault guard for them: a fault in NoBorder's code crashes
+  the app. If NoBorder is killed (`kill -9`) during the ~0.2 ms attach, macOS kills that app too.
+  Enabled only on tested hardware (M1 family).
 
 ## Development
 
