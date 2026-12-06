@@ -50,6 +50,19 @@ public enum Arc64 {
         0xD61F_0000 | (UInt32(register & 0x1F) << 5)
     }
 
+    /// paciza x<d>: sign a code pointer with the IA key and a zero discriminator — the arm64e ABI
+    /// for a C function pointer or an IMP handed to system code. Runs in the target, so it signs
+    /// with the target's keys; a no-op in an arm64 process (measured 2026-12-06), so one blob
+    /// serves both.
+    public static func paciza(_ register: Int) -> UInt32 { 0xDAC1_23E0 | UInt32(register & 0x1F) }
+
+    /// xpaci x<d>: strip a code pointer's signature — for comparing or reading near it, never for
+    /// calling through it. A no-op on an unsigned pointer.
+    public static func xpaci(_ register: Int) -> UInt32 { 0xDAC1_43E0 | UInt32(register & 0x1F) }
+
+    /// braaz x<n>: branch through a code pointer signed IA/zero (an IMP the runtime handed us).
+    public static func braaz(_ register: Int) -> UInt32 { 0xD61F_081F | (UInt32(register & 0x1F) << 5) }
+
     /// str xzr, [x<b>, #<offset>] — writing zero, which is how the script marks itself finished.
     public static func strZero(base: Int, offset: Int) -> UInt32 {
         precondition(offset % 8 == 0 && offset >= 0 && offset < 64 * 1024)

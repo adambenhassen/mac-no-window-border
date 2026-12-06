@@ -6,6 +6,8 @@ import XCTest
 final class AssemblerCheck {
     struct Failed: Error { let reason: String }
     private let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    /// The `-arch` to assemble for: "arm64e" for the pointer-auth instructions.
+    var arch = "arm64"
 
     var available: Bool { which("clang") != nil && which("otool") != nil }
 
@@ -30,7 +32,7 @@ final class AssemblerCheck {
         try (".text\n" + source + "\n").write(to: path, atomically: true, encoding: .utf8)
         let object = dir.appendingPathComponent("\(name).o")
         try? FileManager.default.removeItem(atPath: object.path)   // a stale .o masks a failed clang
-        let clang = run("/usr/bin/xcrun", ["clang", "-c", "-arch", "arm64", "-o", object.path, path.path],
+        let clang = run("/usr/bin/xcrun", ["clang", "-c", "-arch", arch, "-o", object.path, path.path],
                         captureStderr: true)
         guard FileManager.default.fileExists(atPath: object.path) else {
             throw Failed(reason: "assembling \(name).s failed: \(clang ?? "no output")\nsource: \(source)")

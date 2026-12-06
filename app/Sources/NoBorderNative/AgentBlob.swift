@@ -380,6 +380,21 @@ public enum AgentBlob {
     public static let cfMachPortCreateWithPortSlot = 2984
     /// `isKeyWindow` (entry-resolved, selector name index 21): the key read's getter.
     public static let selIsKeyWindowSlot = 2992
+    /// The platform route (Apple apps, `PlatformEntry`): the patch entry's handshake word — 1 when
+    /// the main thread has arrived in the stub, 2 as it leaves — and the controller's go word.
+    public static let patchArrivedSlot = 3000
+    public static let patchGoSlot = 3008
+    /// The function patchCall runs on the main queue with x0 = state (absolute: the entry on
+    /// install, the teardown on removal), and patchCall's done word, set after it returns.
+    public static let patchFnSlot = 3016
+    public static let patchDoneSlot = 3024
+    /// dispatch_async_f and &_dispatch_main_q, installer-prefilled for the platform route.
+    public static let dispatchAsyncFSlot = 3032
+    public static let dispatchMainQueueSlot = 3040
+    /// patchCall's and the patch entry's absolute addresses (installer-prefilled; the removal
+    /// reads the entry's back instead of rebuilding the blob).
+    public static let patchCallAddrSlot = 3048
+    public static let patchEntryAddrSlot = 3056
 
     public struct Built {
         public var code: [UInt32]
@@ -400,6 +415,10 @@ public enum AgentBlob {
         /// its absolute address into `shadowImpAddrSlot` and patches its first four words (a
         /// movImm64 placeholder) with the state-page base so the IMP can reach the op table.
         public var shadowImpOff: Int
+        /// The platform route's two functions (16-aligned after the IMP): patchCall, run on the
+        /// main queue, and the patch entry the controller points x16 at.
+        public var patchCallOff: Int
+        public var patchEntryOff: Int
         /// Where each function ends, in words: the audit ranges (the pad to `cbOff` and the
         /// strings after the callback are data, not code).
         public var entryWordCount: Int
@@ -408,6 +427,8 @@ public enum AgentBlob {
         public var observerWordCount: Int
         public var teardownWordCount: Int
         public var shadowImpWordCount: Int
+        public var patchCallWordCount: Int
+        public var patchEntryWordCount: Int
     }
 
     /// Assemble the blob. `pid` is the target's; the entry formats it into the service name with
@@ -445,6 +466,12 @@ public enum AgentBlob {
         // override left by ANY NoBorder instance (ours or a prior one a force-kill stranded) and
         // reclaim it, instead of mistaking it for a foreign app's own setHasShadow: and skipping.
         let shadowImpOff = (teardownOff + teardown.bytes + 8 + 15) / 16 * 16
+        var patchCall = Assembler()
+        patchCall.assemblePatchCall()
+        let patchCallOff = (shadowImpOff + shadowImp.bytes + 15) / 16 * 16
+        let patchEntryOff = (patchCallOff + patchCall.bytes + 15) / 16 * 16
+        var patchEntry = Assembler()
+        patchEntry.assemblePatchEntry { index in pageSize - (patchEntryOff + 4 * index) }
         let prefix = Array(namePrefix.utf8) + [0]
         // The P1b selector names, 32 bytes each in slot order (selWindowSlot up), the class
         // name last. The entry resolves them once; the strings are RX code-page data.
@@ -498,6 +525,12 @@ public enum AgentBlob {
         code[shadowImpOff / 4 - 1] = UInt32(truncatingIfNeeded: magic >> 32)
         let shadowImpWords = shadowImp.resolve()
         code.append(contentsOf: shadowImpWords)
+        code.append(contentsOf: [UInt32](repeating: 0, count: patchCallOff / 4 - code.count))
+        let patchCallWords = patchCall.resolve()
+        code.append(contentsOf: patchCallWords)
+        code.append(contentsOf: [UInt32](repeating: 0, count: patchEntryOff / 4 - code.count))
+        let patchEntryWords = patchEntry.resolve()
+        code.append(contentsOf: patchEntryWords)
         let pad = (8 - code.count * 4 % 8) % 8
         var tail = [UInt8](repeating: 0, count: pad)
         tail.append(contentsOf: prefix)
@@ -533,9 +566,11 @@ public enum AgentBlob {
         for (i, byte) in Array("v@:B".utf8).enumerated() { state[shadowTypesSlot + i] = byte }
         return Built(code: code, state: state, cbOff: cbOff, timerOff: timerOff,
                      observerOff: observerOff, teardownOff: teardownOff, shadowImpOff: shadowImpOff,
+                     patchCallOff: patchCallOff, patchEntryOff: patchEntryOff,
                      entryWordCount: entryWords.count, cbWordCount: cbWords.count,
                      timerWordCount: timerWords.count, observerWordCount: observerWords.count,
-                     teardownWordCount: teardownWords.count, shadowImpWordCount: shadowImpWords.count)
+                     teardownWordCount: teardownWords.count, shadowImpWordCount: shadowImpWords.count,
+                     patchCallWordCount: patchCallWords.count, patchEntryWordCount: patchEntryWords.count)
     }
 }
 
@@ -809,12 +844,14 @@ private extension AgentBlob.Assembler {
               Arc64.blr(16),
               Arc64.cmpImm(src: 0, imm: 0)])
         branch(.cond(1), "fail")
+        // Code pointers handed to system code are signed (paciza): arm64e checks them; arm64 ignores it.
         // CFMachPortCreate(NULL, cbAddr, &ctx, &available) — the callback in the create context
         // (the P1a-0 shape); delivery still needs the source, which comes last.
         emit([Arc64.ldr(dst: 17, base: 31, offset: 56),
               Arc64.ldr(dst: 16, base: 17, offset: tCreate),
               Arc64.movz(dst: 0, value: 0),
               Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.cbAddrSlot),
+              Arc64.paciza(1),
               Arc64.addImm(dst: 2, src: 31, imm: 0),
               Arc64.addImm(dst: 3, src: 31, imm: 40),
               Arc64.blr(16),
@@ -829,6 +866,7 @@ private extension AgentBlob.Assembler {
               Arc64.movz(dst: 0, value: 0),
               Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.plantedPortSlot),
               Arc64.ldr(dst: 2, base: 17, offset: AgentBlob.cbAddrSlot),
+              Arc64.paciza(2),
               Arc64.addImm(dst: 3, src: 31, imm: 0),
               Arc64.addImm(dst: 4, src: 31, imm: 40),
               Arc64.blr(16),
@@ -965,6 +1003,7 @@ private extension AgentBlob.Assembler {
               Arc64.movz(dst: 3, value: 0x847F),
               Arc64.movk(dst: 3, value: 0x1E, shift: 16),          // 0x1E847F = 1999999
               Arc64.ldr(dst: 4, base: 17, offset: AgentBlob.observerCbAddrSlot),
+              Arc64.paciza(4),
               Arc64.addImm(dst: 5, src: 31, imm: 0),               // &context
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.observerCreateSlot),
               Arc64.blr(16),
@@ -1515,6 +1554,7 @@ private extension AgentBlob.Assembler {
               Arc64.movz(dst: 1, value: 0),
               Arc64.movz(dst: 2, value: 0),
               Arc64.ldr(dst: 3, base: 17, offset: AgentBlob.timerCbAddrSlot),
+              Arc64.paciza(3),
               Arc64.addImm(dst: 4, src: 31, imm: 0),
               Arc64.ldrd(dst: 1, base: 17, offset: AgentBlob.cornerOffSlot),   // interval 0.0
               Arc64.ldr(dst: 16, base: 17, offset: tTimerCreate),
@@ -1615,6 +1655,7 @@ private extension AgentBlob.Assembler {
               Arc64.movz(dst: 1, value: 0),
               Arc64.movz(dst: 2, value: 0),
               Arc64.ldr(dst: 3, base: 17, offset: AgentBlob.timerCbAddrSlot),
+              Arc64.paciza(3),
               Arc64.addImm(dst: 4, src: 31, imm: 0),
               Arc64.ldrd(dst: 1, base: 17, offset: AgentBlob.cornerOffSlot),
               Arc64.ldr(dst: 16, base: 17, offset: tTimerCreate),
@@ -2221,6 +2262,7 @@ private extension AgentBlob.Assembler {
               Arc64.movz(dst: 1, value: 0),
               Arc64.movz(dst: 2, value: 0),
               Arc64.ldr(dst: 3, base: 17, offset: AgentBlob.timerCbAddrSlot),
+              Arc64.paciza(3),
               Arc64.addImm(dst: 4, src: 31, imm: 16),
               Arc64.ldr(dst: 17, base: 31, offset: 8),
               Arc64.ldrd(dst: 1, base: 17, offset: AgentBlob.cornerOffSlot),   // interval 0.0
@@ -2401,20 +2443,24 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 17, base: 31, offset: 0),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodGetImpSlot),
               Arc64.blr(16)])                                    // x0 = curImp
-        emit([Arc64.ldr(dst: 17, base: 31, offset: 0),
+        // x9 = curImp stripped: on arm64e the runtime hands IMPs back signed; ours is stored raw.
+        emit([Arc64.movReg(dst: 9, src: 0),
+              Arc64.xpaci(9),
+              Arc64.ldr(dst: 17, base: 31, offset: 0),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.shadowImpAddrSlot),
-              Arc64.cmpReg(lhs: 0, rhs: 16)])
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
         branch(.cond(0), "obsEnsured")   // b.eq: already our IMP — just mark ensured
         emit([Arc64.ldr(dst: 17, base: 31, offset: 0),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.shadowOrigSlot),
-              Arc64.cmpReg(lhs: 0, rhs: 16)])
+              Arc64.xpaci(16),
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
         branch(.cond(0), "obsDoInstall")   // b.eq: NSWindow's inherited IMP — install over it
         // Not inherited, not our current IMP: is it a NoBorder override left by a PRIOR instance (a
         // force-kill/crash strands it — teardown never ran)? Such an IMP carries the agent magic in
         // the 8 bytes before its entry. If so, reclaim it (force our live IMP); else it is a foreign
         // app's own setHasShadow: — leave it alone. Reading [curImp-8] stays inside that method's
         // code page (our stranded IMP, or — vanishingly rare — a foreign method not at a page start).
-        emit([Arc64.subImmBytes(dst: 1, src: 0, imm: 8),
+        emit([Arc64.subImmBytes(dst: 1, src: 9, imm: 8),
               Arc64.ldr(dst: 1, base: 1, offset: 0),        // the 8 bytes before curImp
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.magicSlot),
               Arc64.cmpReg(lhs: 1, rhs: 16)])
@@ -2427,6 +2473,7 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 0, base: 31, offset: 48),
               Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.selShadowSlot),
               Arc64.ldr(dst: 2, base: 17, offset: AgentBlob.shadowImpAddrSlot),
+              Arc64.paciza(2),
               Arc64.addImm(dst: 3, src: 17, imm: AgentBlob.shadowTypesSlot),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.classAddMethodSlot),
               Arc64.blr(16)])
@@ -2437,6 +2484,7 @@ private extension AgentBlob.Assembler {
               Arc64.blr(16)])   // x0 = Method
         emit([Arc64.ldr(dst: 17, base: 31, offset: 0),
               Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.shadowImpAddrSlot),
+              Arc64.paciza(1),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodSetImpSlot),
               Arc64.blr(16)])
         // Record cls for teardown (count < 4 guaranteed by the full check above).
@@ -2589,9 +2637,13 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 1, base: 17, offset: AgentBlob.shadowOrigSlot),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.methodSetImpSlot),
               Arc64.blr(16)])
-        emit([Arc64.ldr(dst: 17, base: 31, offset: 0),
+        // Compare prev stripped (x9; reloaded at tdShadowNext); x0 keeps the signed prev for the
+        // put-back below.
+        emit([Arc64.movReg(dst: 9, src: 0),
+              Arc64.xpaci(9),
+              Arc64.ldr(dst: 17, base: 31, offset: 0),
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.shadowImpAddrSlot),
-              Arc64.cmpReg(lhs: 0, rhs: 16)])
+              Arc64.cmpReg(lhs: 9, rhs: 16)])
         branch(.cond(0), "tdShadowNext")   // b.eq: it was our override — restored
         // A swizzle stacked on ours: method_setImplementation(m, prev) puts it back, and the pages
         // stay (its saved original is our IMP).
@@ -2765,6 +2817,54 @@ private extension AgentBlob.Assembler {
               Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.shadowOrigSlot),
               Arc64.ldp(dst: 29, dst2: 30, base: 31, offset: 64),
               Arc64.addImm(dst: 31, src: 31, imm: 80),
-              Arc64.br(16)])   // tail-call NSWindow's setHasShadow:(self, _cmd, flag)
+              Arc64.braaz(16)])   // tail-call NSWindow's setHasShadow: through the runtime's signed IMP
+    }
+
+    /// Run on the main queue by the patch entry (dispatch_async_f): call `patchFnSlot` with
+    /// x0 = state, then set `patchDoneSlot` — the controller waits on that word as the executor
+    /// waits on its completion flag.
+    mutating func assemblePatchCall() {
+        emit([Arc64.subImmBytes(dst: 31, src: 31, imm: 32),
+              Arc64.stp(dst: 29, dst2: 30, base: 31, offset: 0),
+              Arc64.str(src: 0, base: 31, offset: 16),            // state, across the call
+              Arc64.ldr(dst: 16, base: 0, offset: AgentBlob.patchFnSlot),
+              Arc64.blr(16),
+              Arc64.ldr(dst: 17, base: 31, offset: 16),
+              Arc64.movz(dst: 16, value: 1),
+              Arc64.str(src: 16, base: 17, offset: AgentBlob.patchDoneSlot),
+              Arc64.ldp(dst: 29, dst2: 30, base: 31, offset: 0),
+              Arc64.addImm(dst: 31, src: 31, imm: 32),
+              Arc64.ret()])
+    }
+
+    /// The platform route's entry. The controller patched the `ret` after the main thread's `svc`
+    /// in mach_msg2_trap to `br x16` and set only x16 = here (an arm64e exception reply cannot move
+    /// PC). Announce arrival, spin until the controller has put the `ret` back — nothing may pass
+    /// that shared site while it is patched — queue patchCall(state) on the main queue, announce
+    /// leaving, then do the displaced `ret`: x30 untouched, x0 (the trap's answer) kept, x16/x17
+    /// scratch at a return. `stateDistance(i)`: bytes from word i to the state page.
+    mutating func assemblePatchEntry(stateDistance: (Int) -> Int) {
+        emit([Arc64.adr(dst: 17, immediate: stateDistance(words.count)),
+              Arc64.movz(dst: 16, value: 1),
+              Arc64.str(src: 16, base: 17, offset: AgentBlob.patchArrivedSlot)])
+        label("peSpin")
+        emit([Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.patchGoSlot)])
+        branch(.cbz(src: 16, nonzero: false), "peSpin")
+        emit([Arc64.subImmBytes(dst: 31, src: 31, imm: 32),
+              Arc64.stp(dst: 29, dst2: 30, base: 31, offset: 0),
+              Arc64.str(src: 0, base: 31, offset: 16),            // the trap's answer, across the call
+              Arc64.ldr(dst: 0, base: 17, offset: AgentBlob.dispatchMainQueueSlot),
+              Arc64.movReg(dst: 1, src: 17),
+              Arc64.ldr(dst: 2, base: 17, offset: AgentBlob.patchCallAddrSlot),
+              Arc64.paciza(2),
+              Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.dispatchAsyncFSlot),
+              Arc64.blr(16)])
+        emit([Arc64.adr(dst: 17, immediate: stateDistance(words.count)),
+              Arc64.movz(dst: 16, value: 2),
+              Arc64.str(src: 16, base: 17, offset: AgentBlob.patchArrivedSlot),
+              Arc64.ldr(dst: 0, base: 31, offset: 16),
+              Arc64.ldp(dst: 29, dst2: 30, base: 31, offset: 0),
+              Arc64.addImm(dst: 31, src: 31, imm: 32),
+              Arc64.ret()])
     }
 }

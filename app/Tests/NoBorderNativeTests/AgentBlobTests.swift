@@ -155,6 +155,9 @@ final class AgentBlobTests: XCTestCase {
                     isCall: isCall, spDelta: spDelta, terminates: terminates)
         }
         if word == 0xD65F_03C0 { return add("ret", terminates: true) }
+        // paciza / xpaci x<d>: pointer-auth sign / strip, register-only (writes Rd, no memory).
+        if word & 0xFFFF_FFE0 == 0xDAC1_23E0 { return add("paciza", writes: [rd(word)]) }
+        if word & 0xFFFF_FFE0 == 0xDAC1_43E0 { return add("xpaci", writes: [rd(word)]) }
         if word & 0xD63F_0000 == 0xD63F_0000 { return add("blr", isCall: true) }
         if word & 0xD61F_0000 == 0xD61F_0000 { return add("br", isCall: true) }
         if (word & 0x7F00_0000) == 0x3400_0000 { return add("cbz") }
@@ -387,6 +390,13 @@ final class AgentBlobTests: XCTestCase {
         // page (x17).
         audit(built.code[built.shadowImpOff / 4..<built.shadowImpOff / 4 + built.shadowImpWordCount],
               label: "shadowImp", storeBases: [31, 10], loadBases: [10, 17, 31])
+        // The platform route: patchCall (main queue) stores on its frame and the state page and
+        // loads its function from the state page through x0; the patch entry touches only its
+        // frame and the state page (x17, from the adr).
+        audit(built.code[built.patchCallOff / 4..<built.patchCallOff / 4 + built.patchCallWordCount],
+              label: "patchCall", storeBases: [31, 17], loadBases: [0, 31])
+        audit(built.code[built.patchEntryOff / 4..<built.patchEntryOff / 4 + built.patchEntryWordCount],
+              label: "patchEntry", storeBases: [31, 17], loadBases: [31, 17])
     }
 
     /// The observer is the real regression re-removal, not a stub: it reads the `hasShadow` gate
@@ -606,7 +616,8 @@ final class AgentBlobTests: XCTestCase {
     }
 
     /// Leftover reclaim: the agent magic sits in the 8 bytes immediately before the setHasShadow:
-    /// IMP entry, and the observer's install guard reads [curImp-8] (through x1) and compares it to
+    /// IMP entry, and the observer's install guard reads [curImp-8] (curImp stripped into x9, read
+    /// through x1) and compares it to
     /// the blob magic — so an override left by a prior instance (force-kill, no teardown) is
     /// recognized and reclaimed instead of skipped as foreign.
     func testOverrideCarriesMagicAndGuardReadsIt() {
@@ -616,7 +627,7 @@ final class AgentBlobTests: XCTestCase {
         XCTAssertEqual(built.code[built.shadowImpOff / 4 - 1], UInt32(truncatingIfNeeded: AgentBlob.magic >> 32),
                        "magic high word precedes the IMP")
         let obs = built.code[built.observerOff / 4..<built.observerOff / 4 + built.observerWordCount]
-        XCTAssertTrue(obs.contains(Arc64.subImmBytes(dst: 1, src: 0, imm: 8)), "guard computes curImp-8")
+        XCTAssertTrue(obs.contains(Arc64.subImmBytes(dst: 1, src: 9, imm: 8)), "guard computes curImp-8")
         XCTAssertTrue(obs.contains(Arc64.ldr(dst: 1, base: 1, offset: 0)), "guard reads the word before curImp")
         XCTAssertTrue(obs.contains(Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.magicSlot)),
                       "guard loads the blob magic to compare")
@@ -778,5 +789,73 @@ final class AgentBlobTests: XCTestCase {
         }
         XCTAssertEqual(cb[target(of: cb, at: down + 6)], Arc64.ldr(dst: 16, base: 31, offset: 56),
                        "ack (its drain check)")
+    }
+
+    func testPointerAuthEncodingsAgainstSystemAssembler() throws {
+        let asm = AssemblerCheck()
+        try XCTSkipUnless(asm.available, "no clang/otool")
+        asm.arch = "arm64e"
+        let hand = try asm.bytes(forHand: ["paciza x1", "paciza x3", "xpaci x9", "xpaci x16", "braaz x16"])
+        let words = try asm.bytes(forWords: [Arc64.paciza(1), Arc64.paciza(3), Arc64.xpaci(9), Arc64.xpaci(16),
+                                             Arc64.braaz(16)])
+        XCTAssertEqual(hand, words)
+    }
+
+    /// Every own code address loaded into an argument register for system code is signed next.
+    func testEveryOwnCodePointerHandedOutIsSigned() {
+        let built = AgentBlob.build(pid: 1)
+        let own = [AgentBlob.cbAddrSlot, AgentBlob.timerCbAddrSlot, AgentBlob.observerCbAddrSlot,
+                   AgentBlob.shadowImpAddrSlot, AgentBlob.patchCallAddrSlot]
+        var handedOut = 0
+        for (i, word) in built.code.enumerated() {
+            for slot in own {
+                for reg in 1...4 where word == Arc64.ldr(dst: reg, base: 17, offset: slot) {
+                    handedOut += 1
+                    XCTAssertEqual(built.code[i + 1], Arc64.paciza(reg), "x\(reg) from slot \(slot) at word \(i)")
+                }
+            }
+        }
+        XCTAssertEqual(handedOut, 9)
+    }
+
+    /// The override reaches NSWindow's setHasShadow: through the runtime's signed IMP.
+    func testOverrideTailCallAuthenticatesTheOriginal() {
+        let built = AgentBlob.build(pid: 1)
+        let imp = built.code[(built.shadowImpOff / 4)..<(built.shadowImpOff / 4 + built.shadowImpWordCount)]
+        XCTAssertTrue(imp.contains(Arc64.braaz(16)))
+        XCTAssertFalse(imp.contains(Arc64.br(16)))
+    }
+
+    /// IMPs from the runtime are compared and dereferenced only stripped.
+    func testRuntimeIMPsAreStrippedBeforeUse() {
+        let code = AgentBlob.build(pid: 1).code
+        XCTAssertEqual(code.filter { $0 == Arc64.xpaci(9) }.count, 2)    // observer + teardown curImp/prev
+        XCTAssertEqual(code.filter { $0 == Arc64.xpaci(16) }.count, 1)   // observer's shadowOrig
+        XCTAssertTrue(code.contains(Arc64.subImmBytes(dst: 1, src: 9, imm: 8)))   // [curImp-8] from x9
+    }
+
+    func testPatchSlotsAreFreeDistinctAndInPage() {
+        let slots = [AgentBlob.patchArrivedSlot, AgentBlob.patchGoSlot, AgentBlob.patchFnSlot,
+                     AgentBlob.patchDoneSlot, AgentBlob.dispatchAsyncFSlot, AgentBlob.dispatchMainQueueSlot,
+                     AgentBlob.patchCallAddrSlot, AgentBlob.patchEntryAddrSlot]
+        XCTAssertEqual(Set(slots).count, slots.count)
+        XCTAssertGreaterThanOrEqual(slots.min()!, AgentBlob.selIsKeyWindowSlot + 8)
+        XCTAssertLessThan(slots.max()! + 8, AgentBlob.pageSize)
+        XCTAssertTrue(slots.allSatisfy { $0 % 8 == 0 })
+    }
+
+    func testPatchEntryHandshakesQueuesAndReturns() {
+        let built = AgentBlob.build(pid: 1)
+        XCTAssertLessThanOrEqual(built.code.count * 4, AgentBlob.pageSize)
+        let start = built.patchEntryOff / 4
+        let words = Array(built.code[start..<(start + built.patchEntryWordCount)])
+        XCTAssertEqual(words[0], Arc64.adr(dst: 17, immediate: AgentBlob.pageSize - built.patchEntryOff))
+        XCTAssertTrue(words.contains(Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.patchGoSlot)))
+        XCTAssertTrue(words.contains(Arc64.ldr(dst: 16, base: 17, offset: AgentBlob.dispatchAsyncFSlot)))
+        XCTAssertEqual(words.last, Arc64.ret())
+        let call = Array(built.code[(built.patchCallOff / 4)..<(built.patchCallOff / 4 + built.patchCallWordCount)])
+        XCTAssertTrue(call.contains(Arc64.ldr(dst: 16, base: 0, offset: AgentBlob.patchFnSlot)))
+        XCTAssertTrue(call.contains(Arc64.str(src: 16, base: 17, offset: AgentBlob.patchDoneSlot)))
+        XCTAssertEqual(call.last, Arc64.ret())
     }
 }
